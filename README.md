@@ -30,3 +30,11 @@ to begin execution after successful initialization.
     make install
 
 The default install location is `%USERPROFILE%\.local\bin\vm-manager.exe`.
+
+## License
+
+Released under the **MIT License**. See [LICENSE](LICENSE) for the complete license text.
+
+## Author
+
+Thomas Hamilton
