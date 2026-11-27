@@ -1,0 +1,876 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commdlg.h>
+#include <commctrl.h>
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "machine_config.h"
+
+#define APP_NAME "VM Manager"
+#define APP_VERSION "0.0.12"
+
+#define IDC_MACHINE_LIST 1001
+#define IDC_NEW 1002
+#define IDC_SETTINGS 1003
+#define IDC_DELETE 1004
+#define IDC_START 1005
+
+#define IDC_NAME 2001
+#define IDC_MEMORY 2002
+#define IDC_ARCH 2006
+#define IDC_MACHINE_ICON 2003
+#define IDC_BIOS 2004
+#define IDC_BIOS_BROWSE 2005
+#define IDC_I0M 2010
+#define IDC_I0M_BROWSE 2011
+#define IDC_I0S 2012
+#define IDC_I0S_BROWSE 2013
+#define IDC_I1M 2014
+#define IDC_I1M_BROWSE 2015
+#define IDC_I1S 2016
+#define IDC_I1S_BROWSE 2017
+#define IDC_SWITCH_HOST 2020
+#define IDC_SWITCH_PORT 2021
+#define IDC_MAC 2022
+#define IDC_NETWORK_NAME 2023
+#define IDC_NETWORK_VNI 2024
+#define IDC_NETWORK_ENABLED 2025
+#define IDC_IDE_ENABLED 2026
+#define IDC_FDC_ENABLED 2027
+#define IDC_VIDEO_TYPE 2028
+#define IDC_STORAGE_TYPE0 2040
+#define IDC_STORAGE_BROWSE0 2050
+#define IDC_FD0 2060
+#define IDC_FD1 2061
+#define IDC_FD0_BROWSE 2062
+#define IDC_FD1_BROWSE 2063
+#define IDC_SAVE 2090
+#define IDC_CANCEL 2091
+
+#define MAX_MACHINES 256
+
+typedef struct machine_item {
+    char path[VM_MACHINE_PATH_MAX];
+    vm_machine_config_t cfg;
+} machine_item_t;
+
+static HINSTANCE g_instance;
+static HWND g_main;
+static HWND g_list;
+static machine_item_t g_items[MAX_MACHINES];
+static unsigned g_item_count;
+static char g_machine_dir[VM_MACHINE_PATH_MAX];
+static HBRUSH g_main_brush;
+static HBRUSH g_content_brush;
+
+#define UI_SURFACE_COLOR RGB(218, 222, 226)
+#define UI_CONTENT_COLOR RGB(255, 255, 255)
+
+typedef struct editor_state {
+    HWND wnd;
+    HWND name, arch, icon, bios, bios_browse;
+    HWND hw_list, page_box;
+    HWND cpu_label, cpu_count, cpu_note;
+    HWND mem_label, memory, mem_note;
+    HWND storage_title, i0m_label, i0m, i0m_browse, i0s_label, i0s, i0s_browse;
+    HWND i1m_label, i1m, i1m_browse, i1s_label, i1s, i1s_browse, add_storage;
+    HWND ide_enabled, fdc_enabled, video_label, video_type;
+    HWND types[4], floppy[2], floppy_labels[2], floppy_browse[2];
+    HWND network_title, nic0_label, network_enabled, switch_host_label, switch_host, switch_port_label, switch_port;
+    HWND mac_label, mac, network_note, add_nic;
+    HWND network_name_label, network_name, network_vni_label, network_vni;
+    int editing_index;
+    int accepted;
+    vm_machine_config_t cfg;
+} editor_state_t;
+
+
+
+static const char *g_icon_names[] = { "linux", "windows", "debian", "unix", "server", "arm7", "t32", "x86", "freebsd", "router", "database", "workstation", "aarch64" };
+#define ICON_NAME_COUNT (sizeof(g_icon_names) / sizeof(g_icon_names[0]))
+
+static void center_window_on_monitor(HWND wnd)
+{
+    RECT wr, work;
+    MONITORINFO mi;
+    HMONITOR mon;
+    int w, h, x, y;
+    if (!GetWindowRect(wnd, &wr)) return;
+    mon = MonitorFromWindow(wnd, MONITOR_DEFAULTTONEAREST);
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoA(mon, &mi)) return;
+    work = mi.rcWork;
+    w = wr.right - wr.left;
+    h = wr.bottom - wr.top;
+    x = work.left + ((work.right - work.left) - w) / 2;
+    y = work.top + ((work.bottom - work.top) - h) / 2;
+    SetWindowPos(wnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static int icon_index(const char *name)
+{
+    size_t i;
+    for (i = 0; i < ICON_NAME_COUNT; ++i)
+        if (name && _stricmp(name, g_icon_names[i]) == 0) return (int)i;
+    return 6;
+}
+
+static void fill_rect_color(HDC dc, int l, int t, int r, int b, COLORREF c)
+{
+    RECT rc = { l, t, r, b };
+    HBRUSH br = CreateSolidBrush(c);
+    FillRect(dc, &rc, br);
+    DeleteObject(br);
+}
+
+static void draw_machine_icon(HDC dc, int x, int y, int size, const char *name)
+{
+    int k = icon_index(name);
+    int m = size / 8;
+    HPEN oldpen, pen;
+    HBRUSH oldbrush, br;
+    SetBkMode(dc, TRANSPARENT);
+    if (k == 0) { /* Linux-ish penguin */
+        br = CreateSolidBrush(RGB(35,35,38)); oldbrush = SelectObject(dc, br);
+        Ellipse(dc, x+m, y, x+size-m, y+size-m/2); SelectObject(dc, oldbrush); DeleteObject(br);
+        br = CreateSolidBrush(RGB(245,245,240)); oldbrush = SelectObject(dc, br);
+        Ellipse(dc, x+size/3, y+size/3, x+size*2/3, y+size*7/8); SelectObject(dc, oldbrush); DeleteObject(br);
+        br = CreateSolidBrush(RGB(245,170,25)); oldbrush = SelectObject(dc, br);
+        POINT beak[3]={{x+size/2,y+size/3},{x+size/3,y+size/2},{x+size*2/3,y+size/2}};
+        Polygon(dc, beak, 3);
+        Ellipse(dc,x+m,y+size*3/4,x+size/2,y+size); Ellipse(dc,x+size/2,y+size*3/4,x+size-m,y+size);
+        SelectObject(dc, oldbrush); DeleteObject(br);
+    } else if (k == 1) { /* four-pane desktop */
+        int gap=2, q=(size-gap*3)/2;
+        fill_rect_color(dc,x+gap,y+gap,x+gap+q,y+gap+q,RGB(40,145,235));
+        fill_rect_color(dc,x+gap*2+q,y+gap,x+size-gap,y+gap+q,RGB(40,145,235));
+        fill_rect_color(dc,x+gap,y+gap*2+q,x+gap+q,y+size-gap,RGB(40,145,235));
+        fill_rect_color(dc,x+gap*2+q,y+gap*2+q,x+size-gap,y+size-gap,RGB(40,145,235));
+    } else if (k == 2) { /* Debian-inspired swirl */
+        pen=CreatePen(PS_SOLID,size>=40?4:3,RGB(205,25,70)); oldpen=SelectObject(dc,pen);
+        Arc(dc,x+m,y+m,x+size-m,y+size-m,x+size-m,y+size/2,x+size/2,y+m);
+        Arc(dc,x+size/4,y+size/4,x+size*3/4,y+size*3/4,x+size*3/4,y+size/2,x+size/2,y+size/4);
+        Arc(dc,x+size*3/8,y+size*3/8,x+size*5/8,y+size*5/8,x+size*5/8,y+size/2,x+size/2,y+size*3/8);
+        SelectObject(dc,oldpen); DeleteObject(pen);
+    } else if (k == 3) { /* Unix terminal */
+        fill_rect_color(dc,x+m,y+m,x+size-m,y+size-m,RGB(28,30,32));
+        pen=CreatePen(PS_SOLID,2,RGB(60,220,80)); oldpen=SelectObject(dc,pen);
+        MoveToEx(dc,x+size/4,y+size/3,NULL); LineTo(dc,x+size/2,y+size/2); LineTo(dc,x+size/4,y+size*2/3);
+        MoveToEx(dc,x+size/2,y+size*2/3,NULL); LineTo(dc,x+size*3/4,y+size*2/3);
+        SelectObject(dc,oldpen); DeleteObject(pen);
+    } else if (k == 4) { /* server */
+        int i;
+        fill_rect_color(dc,x+m,y,x+size-m,y+size,RGB(55,58,62));
+        for(i=0;i<3;i++) { int yy=y+3+i*(size-4)/3; fill_rect_color(dc,x+m+3,yy,x+size-m-3,yy+(size-8)/4,RGB(25,27,29)); fill_rect_color(dc,x+size-m-7,yy+2,x+size-m-4,yy+5,RGB(35,170,235)); }
+    } else if(k==8) { /* FreeBSD-inspired red daemon silhouette */
+        HBRUSH b=CreateSolidBrush(RGB(190,40,48)); HBRUSH old=(HBRUSH)SelectObject(dc,b);
+        Ellipse(dc,x+m,y+m,x+size-m,y+size-m);
+        POINT horns[3]={{x+size/4,y+size/3},{x+m,y},{x+size/2,y+size/4}};
+        Polygon(dc,horns,3);
+        POINT horns2[3]={{x+size*3/4,y+size/3},{x+size-m,y},{x+size/2,y+size/4}};
+        Polygon(dc,horns2,3);
+        SelectObject(dc,old);DeleteObject(b);
+    } else if(k==9) { /* router */
+        fill_rect_color(dc,x+m,y+size/3,x+size-m,y+size*3/4,RGB(54,104,172));
+        pen=CreatePen(PS_SOLID,2,RGB(220,235,250));oldpen=SelectObject(dc,pen);
+        MoveToEx(dc,x+size/4,y+size/2,NULL);LineTo(dc,x+size*3/4,y+size/2);
+        MoveToEx(dc,x+size/2,y+size/3,NULL);LineTo(dc,x+size/2,y+size/5);
+        SelectObject(dc,oldpen);DeleteObject(pen);
+    } else if(k==10) { /* database cylinder */
+        HBRUSH b=CreateSolidBrush(RGB(87,123,175));HBRUSH old=(HBRUSH)SelectObject(dc,b);
+        Rectangle(dc,x+m,y+size/4,x+size-m,y+size*3/4);
+        Ellipse(dc,x+m,y+size/8,x+size-m,y+size*3/8);
+        Ellipse(dc,x+m,y+size*5/8,x+size-m,y+size*7/8);
+        SelectObject(dc,old);DeleteObject(b);
+    } else if(k==11) { /* workstation monitor */
+        fill_rect_color(dc,x+m,y+m,x+size-m,y+size*2/3,RGB(47,75,105));
+        fill_rect_color(dc,x+m+3,y+m+3,x+size-m-3,y+size*2/3-3,RGB(91,172,213));
+        fill_rect_color(dc,x+size/2-2,y+size*2/3,x+size/2+2,y+size*7/8,RGB(70,75,83));
+        fill_rect_color(dc,x+size/4,y+size*7/8,x+size*3/4,y+size*7/8+2,RGB(70,75,83));
+    } else { /* architecture chips */
+        int i;
+        COLORREF body = (k == 5) ? RGB(214,72,52) :
+                        (k == 6) ? RGB(24,166,181) :
+                        (k == 12) ? RGB(93,72,173) :
+                                   RGB(38,142,96);
+        COLORREF edge = (k == 5) ? RGB(125,38,28) :
+                        (k == 6) ? RGB(12,92,102) :
+                        (k == 12) ? RGB(51,35,106) :
+                                   RGB(20,86,58);
+        COLORREF pins = (k == 7 || k == 12) ? RGB(224,178,64) : RGB(205,210,218);
+
+        fill_rect_color(dc,x+m,y+m,x+size-m,y+size-m,body);
+        pen=CreatePen(PS_SOLID,1,edge); oldpen=SelectObject(dc,pen);
+        Rectangle(dc,x+m,y+m,x+size-m,y+size-m);
+        SelectObject(dc,oldpen); DeleteObject(pen);
+
+        pen=CreatePen(PS_SOLID,2,pins); oldpen=SelectObject(dc,pen);
+        for(i=0;i<4;i++) {
+            int p=y+m+3+i*(size-2*m-6)/3;
+            int hp=x+m+3+i*(size-2*m-6)/3;
+            MoveToEx(dc,x,p,NULL); LineTo(dc,x+m,p);
+            MoveToEx(dc,x+size-m,p,NULL); LineTo(dc,x+size,p);
+            MoveToEx(dc,hp,y,NULL); LineTo(dc,hp,y+m);
+            MoveToEx(dc,hp,y+size-m,NULL); LineTo(dc,hp,y+size);
+        }
+        SelectObject(dc,oldpen); DeleteObject(pen);
+
+        /* T32 stays an unadorned colored chip; ARM/x86 carry a small mark. */
+        if (k != 6) {
+            const char *mark = (k == 5) ? "ARM" : "x86";
+            SetTextColor(dc,RGB(255,255,255));
+            { HFONT f=CreateFontA(-(size/4),0,0,0,FW_BOLD,FALSE,FALSE,FALSE,ANSI_CHARSET,
+                                  OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,DEFAULT_QUALITY,
+                                  DEFAULT_PITCH|FF_DONTCARE,"Segoe UI");
+              HFONT of=(HFONT)SelectObject(dc,f);
+              RECT r={x+m,y+m,x+size-m,y+size-m};
+              DrawTextA(dc,mark,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+              SelectObject(dc,of); DeleteObject(f); }
+        }
+    }
+}
+
+static void message(HWND owner, const char *text, UINT flags)
+{
+    MessageBoxA(owner, text, APP_NAME, flags);
+}
+
+static int path_copy(char *dst, size_t dst_size, const char *src)
+{
+    size_t n;
+    if (!dst || dst_size == 0 || !src) return 0;
+    n = strlen(src);
+    if (n >= dst_size) return 0;
+    memcpy(dst, src, n + 1);
+    return 1;
+}
+
+static int path_join(char *dst, size_t dst_size,
+                     const char *dir, const char *name)
+{
+    size_t dlen, nlen;
+    int need_sep;
+    if (!dst || dst_size == 0 || !dir || !name) return 0;
+    dlen = strlen(dir);
+    nlen = strlen(name);
+    need_sep = dlen != 0 && dir[dlen - 1] != '\\' && dir[dlen - 1] != '/';
+    if (dlen + (size_t)need_sep + nlen + 1 > dst_size) return 0;
+    memcpy(dst, dir, dlen);
+    if (need_sep) dst[dlen++] = '\\';
+    memcpy(dst + dlen, name, nlen + 1);
+    return 1;
+}
+
+static int ensure_directory(const char *path)
+{
+    char tmp[VM_MACHINE_PATH_MAX];
+    char *p;
+    if (!path_copy(tmp, sizeof(tmp), path)) return 0;
+    for (p = tmp + 3; *p; ++p) {
+        if (*p == '\\' || *p == '/') {
+            char save = *p;
+            *p = '\0';
+            CreateDirectoryA(tmp, NULL);
+            *p = save;
+        }
+    }
+    if (CreateDirectoryA(tmp, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) return 1;
+    return 0;
+}
+
+static int init_machine_dir(void)
+{
+    const char *home = getenv("USERPROFILE");
+    if (!home || !*home) return 0;
+    if (!path_join(g_machine_dir, sizeof(g_machine_dir), home, ".vmmanager\\machines")) return 0;
+    return ensure_directory(g_machine_dir);
+}
+
+static int has_ini_suffix(const char *name)
+{
+    size_t n = strlen(name);
+    return n >= 4 && _stricmp(name + n - 4, ".ini") == 0;
+}
+
+static void refresh_list(void)
+{
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    char pattern[VM_MACHINE_PATH_MAX];
+    int keep = (int)SendMessageA(g_list, LB_GETCURSEL, 0, 0);
+    g_item_count = 0;
+    SendMessageA(g_list, LB_RESETCONTENT, 0, 0);
+    if (!path_join(pattern, sizeof(pattern), g_machine_dir, "*.ini")) {
+        message(g_main, "Machine directory path is too long.", MB_OK | MB_ICONERROR);
+        return;
+    }
+    h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            char err[256];
+            machine_item_t *item;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !has_ini_suffix(fd.cFileName)) continue;
+            if (g_item_count >= MAX_MACHINES) break;
+            item = &g_items[g_item_count];
+            if (!path_join(item->path, sizeof(item->path), g_machine_dir, fd.cFileName)) continue;
+            if (!vm_machine_config_load(item->path, &item->cfg, err, sizeof(err))) continue;
+            SendMessageA(g_list, LB_ADDSTRING, 0, (LPARAM)item->cfg.name);
+            ++g_item_count;
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    if (g_item_count) {
+        if (keep < 0 || (unsigned)keep >= g_item_count) keep = 0;
+        SendMessageA(g_list, LB_SETCURSEL, (WPARAM)keep, 0);
+    }
+}
+
+static int selected_index(void)
+{
+    LRESULT i = SendMessageA(g_list, LB_GETCURSEL, 0, 0);
+    return i == LB_ERR ? -1 : (int)i;
+}
+
+static void slugify(const char *name, char *out, size_t n)
+{
+    size_t j = 0;
+    int dash = 0;
+    while (*name && j + 1 < n) {
+        unsigned char c = (unsigned char)*name++;
+        if (isalnum(c)) {
+            out[j++] = (char)tolower(c);
+            dash = 0;
+        } else if (!dash && j && j + 1 < n) {
+            out[j++] = '-';
+            dash = 1;
+        }
+    }
+    while (j && out[j - 1] == '-') --j;
+    if (!j) snprintf(out, n, "machine"); else out[j] = '\0';
+}
+
+static void browse_file(HWND owner, HWND edit, const char *filter)
+{
+    OPENFILENAMEA ofn;
+    char path[MAX_PATH * 4] = "";
+    GetWindowTextA(edit, path, sizeof(path));
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = sizeof(path);
+    ofn.lpstrFilter = filter;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameA(&ofn)) SetWindowTextA(edit, path);
+}
+
+static HWND add_label(HWND w, const char *text, int x, int y, int width)
+{
+    return CreateWindowExA(0, "STATIC", text, WS_CHILD | WS_VISIBLE,
+                           x, y + 3, width, 20, w, NULL, g_instance, NULL);
+}
+static HWND add_edit(HWND w, const char *text, int id, int x, int y, int width)
+{
+    return CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", text,
+                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                           x, y, width, 24, w, (HMENU)(INT_PTR)id, g_instance, NULL);
+}
+static HWND add_button(HWND w, const char *text, int id, int x, int y, int width)
+{
+    return CreateWindowExA(0, "BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                           x, y, width, 25, w, (HMENU)(INT_PTR)id, g_instance, NULL);
+}
+
+static const char *g_hw_names[] = { "CPU", "Memory", "Storage", "Network", "Video" };
+#define HW_COUNT 5
+#define IDC_HW_LIST 2100
+#define IDC_CPU_COUNT 2101
+#define IDC_ADD_STORAGE 2102
+#define IDC_ADD_NIC 2103
+
+typedef enum hw_icon_kind { HW_CPU, HW_MEMORY, HW_STORAGE, HW_NETWORK, HW_DISK, HW_CDROM, HW_NIC, HW_VIDEO } hw_icon_kind_t;
+
+static void draw_hw_icon(HDC dc, int x, int y, int size, hw_icon_kind_t kind)
+{
+    HPEN pen, oldpen;
+    HBRUSH br, oldbrush;
+    int m = size / 6, i;
+    COLORREF ink = RGB(65, 72, 80), fill = RGB(220, 226, 232), accent = RGB(64, 132, 196);
+    pen = CreatePen(PS_SOLID, 2, ink); oldpen = (HPEN)SelectObject(dc, pen);
+    br = CreateSolidBrush(fill); oldbrush = (HBRUSH)SelectObject(dc, br);
+    if (kind == HW_CPU) {
+        Rectangle(dc, x+m, y+m, x+size-m, y+size-m);
+        for (i=0;i<4;i++) { int p=y+m+3+i*(size-2*m-6)/3; MoveToEx(dc,x,p,NULL); LineTo(dc,x+m,p); MoveToEx(dc,x+size-m,p,NULL); LineTo(dc,x+size,p); }
+        for (i=0;i<4;i++) { int p=x+m+3+i*(size-2*m-6)/3; MoveToEx(dc,p,y,NULL); LineTo(dc,p,y+m); MoveToEx(dc,p,y+size-m,NULL); LineTo(dc,p,y+size); }
+        fill_rect_color(dc,x+size/3,y+size/3,x+size*2/3,y+size*2/3,accent);
+    } else if (kind == HW_MEMORY) {
+        Rectangle(dc,x+2,y+size/4,x+size-2,y+size*3/4);
+        for(i=0;i<4;i++) fill_rect_color(dc,x+5+i*(size-10)/4,y+size/3,x+10+i*(size-10)/4,y+size*2/3,accent);
+        for(i=0;i<5;i++){ int p=x+4+i*(size-8)/4; MoveToEx(dc,p,y+size*3/4,NULL); LineTo(dc,p,y+size-2); }
+    } else if (kind == HW_STORAGE || kind == HW_DISK) {
+        RoundRect(dc,x+2,y+3,x+size-2,y+size-3,5,5);
+        Ellipse(dc,x+size/5,y+size/5,x+size*4/5,y+size*4/5);
+        Ellipse(dc,x+size*2/5,y+size*2/5,x+size*3/5,y+size*3/5);
+    } else if (kind == HW_CDROM) {
+        Ellipse(dc,x+2,y+2,x+size-2,y+size-2); Ellipse(dc,x+size*2/5,y+size*2/5,x+size*3/5,y+size*3/5);
+    } else if (kind == HW_VIDEO) {
+        Rectangle(dc,x+2,y+3,x+size-2,y+size*3/4);
+        fill_rect_color(dc,x+6,y+7,x+size-6,y+size*3/4-4,accent);
+        MoveToEx(dc,x+size/2,y+size*3/4,NULL);LineTo(dc,x+size/2,y+size-3);
+        MoveToEx(dc,x+size/4,y+size-3,NULL);LineTo(dc,x+size*3/4,y+size-3);
+    } else if (kind == HW_NETWORK) {
+        Ellipse(dc,x+size/2-4,y+2,x+size/2+4,y+10); Ellipse(dc,x+2,y+size-10,x+10,y+size-2); Ellipse(dc,x+size-10,y+size-10,x+size-2,y+size-2);
+        MoveToEx(dc,x+size/2,y+10,NULL); LineTo(dc,x+6,y+size-10); MoveToEx(dc,x+size/2,y+10,NULL); LineTo(dc,x+size-6,y+size-10); MoveToEx(dc,x+10,y+size-6,NULL); LineTo(dc,x+size-10,y+size-6);
+    } else {
+        Rectangle(dc,x+3,y+size/4,x+size-3,y+size*3/4); fill_rect_color(dc,x+size/3,y+size/3,x+size*2/3,y+size*2/3,accent);
+        MoveToEx(dc,x+size/2,y+size*3/4,NULL); LineTo(dc,x+size/2,y+size-2);
+    }
+    SelectObject(dc, oldbrush); DeleteObject(br); SelectObject(dc, oldpen); DeleteObject(pen);
+}
+
+static void show_control(HWND h, int show) { if (h) ShowWindow(h, show ? SW_SHOW : SW_HIDE); }
+
+static void editor_show_page(editor_state_t *s, int page)
+{
+    HWND cpu[] = { s->cpu_label, s->cpu_count, s->cpu_note };
+    HWND mem[] = { s->mem_label, s->memory, s->mem_note };
+    HWND sto[] = { s->storage_title, s->i0m_label, s->i0m, s->i0m_browse, s->i0s_label, s->i0s, s->i0s_browse,
+                   s->i1m_label, s->i1m, s->i1m_browse, s->i1s_label, s->i1s, s->i1s_browse, s->add_storage, s->types[0],s->types[1],s->types[2],s->types[3],
+                   s->floppy[0],s->floppy[1],s->floppy_labels[0],s->floppy_labels[1],s->floppy_browse[0],s->floppy_browse[1],s->ide_enabled,s->fdc_enabled };
+    HWND net[] = { s->network_title, s->nic0_label, s->switch_host_label, s->switch_host, s->switch_port_label, s->switch_port,
+                   s->mac_label, s->mac, s->network_note, s->add_nic, s->network_enabled, s->network_name_label, s->network_name, s->network_vni_label, s->network_vni };
+    HWND video[]={s->video_label,s->video_type};
+    size_t i;
+    for(i=0;i<sizeof(video)/sizeof(video[0]);i++)show_control(video[i],page==4);
+    for(i=0;i<sizeof(cpu)/sizeof(cpu[0]);i++) show_control(cpu[i], page==0);
+    for(i=0;i<sizeof(mem)/sizeof(mem[0]);i++) show_control(mem[i], page==1);
+    for(i=0;i<sizeof(sto)/sizeof(sto[0]);i++) show_control(sto[i], page==2);
+    for(i=0;i<sizeof(net)/sizeof(net[0]);i++) show_control(net[i], page==3);
+}
+
+static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    editor_state_t *s = (editor_state_t *)GetWindowLongPtrA(wnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTA *cs = (CREATESTRUCTA *)lp;
+        char mem[32], cpu[16], port[16], vni[24];
+        s = (editor_state_t *)cs->lpCreateParams; s->wnd = wnd; SetWindowLongPtrA(wnd, GWLP_USERDATA, (LONG_PTR)s);
+        add_label(wnd,"Machine name:",18,18,100); s->name=add_edit(wnd,s->cfg.name,IDC_NAME,120,15,300);
+        add_label(wnd,"Architecture:",440,18,85); s->arch=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,525,15,180,120,wnd,(HMENU)(INT_PTR)IDC_ARCH,g_instance,NULL);
+        SendMessageA(s->arch,CB_ADDSTRING,0,(LPARAM)"t32"); SendMessageA(s->arch,CB_ADDSTRING,0,(LPARAM)"arm7"); SendMessageA(s->arch,CB_ADDSTRING,0,(LPARAM)"x86"); SendMessageA(s->arch,CB_ADDSTRING,0,(LPARAM)"aarch64");
+        SendMessageA(s->arch,CB_SETCURSEL,(WPARAM)(_stricmp(s->cfg.architecture,"arm7")==0?1:(_stricmp(s->cfg.architecture,"x86")==0?2:(_stricmp(s->cfg.architecture,"aarch64")==0?3:0))),0);
+        add_label(wnd,"Machine icon:",18,55,100); s->icon=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS,120,52,180,252,wnd,(HMENU)(INT_PTR)IDC_MACHINE_ICON,g_instance,NULL);
+        { size_t i; for(i=0;i<ICON_NAME_COUNT;i++) SendMessageA(s->icon,CB_ADDSTRING,0,(LPARAM)g_icon_names[i]); }
+        SendMessageA(s->icon,CB_SETMINVISIBLE,8,0);
+        SendMessageA(s->icon,CB_SETCURSEL,(WPARAM)icon_index(s->cfg.icon),0);
+        add_label(wnd,"BIOS:",320,55,45); s->bios=add_edit(wnd,s->cfg.bios,IDC_BIOS,365,52,260); s->bios_browse=add_button(wnd,"Browse...",IDC_BIOS_BROWSE,633,51,72);
+
+        s->hw_list=CreateWindowExA(WS_EX_CLIENTEDGE,"LISTBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|LBS_NOTIFY|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS,18,100,170,330,wnd,(HMENU)(INT_PTR)IDC_HW_LIST,g_instance,NULL);
+        { int i; for(i=0;i<HW_COUNT;i++) SendMessageA(s->hw_list,LB_ADDSTRING,0,(LPARAM)g_hw_names[i]); } SendMessageA(s->hw_list,LB_SETCURSEL,0,0);
+        s->page_box=CreateWindowExA(WS_EX_CLIENTEDGE,"STATIC","",WS_CHILD|WS_VISIBLE,205,100,500,330,wnd,NULL,g_instance,NULL);
+
+        snprintf(cpu,sizeof(cpu),"%u",s->cfg.cpu_count?s->cfg.cpu_count:1u); s->cpu_label=add_label(wnd,"Processors:",230,135,100); s->cpu_count=add_edit(wnd,cpu,IDC_CPU_COUNT,335,132,80); s->cpu_note=NULL;
+        snprintf(mem,sizeof(mem),"%u",s->cfg.memory_mb); s->mem_label=add_label(wnd,"Memory (MB):",230,135,100); s->memory=add_edit(wnd,mem,IDC_MEMORY,335,132,100); s->mem_note=add_label(wnd,"Guest physical memory assigned to this machine.",230,175,350);
+
+        s->storage_title=add_label(wnd,"IDE attachments (position / guest device / image)",230,116,430);
+        s->ide_enabled=CreateWindowExA(0,"BUTTON","Enable IDE controller",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,220,385,220,24,wnd,(HMENU)(INT_PTR)IDC_IDE_ENABLED,g_instance,NULL);
+        SendMessageA(s->ide_enabled,BM_SETCHECK,s->cfg.ide_enabled?BST_CHECKED:BST_UNCHECKED,0);
+        s->fdc_enabled=CreateWindowExA(0,"BUTTON","Enable FDC controller",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,450,385,220,24,wnd,(HMENU)(INT_PTR)IDC_FDC_ENABLED,g_instance,NULL);
+        SendMessageA(s->fdc_enabled,BM_SETCHECK,s->cfg.fdc_enabled?BST_CHECKED:BST_UNCHECKED,0);
+        {
+            const char *labels[4]={"IDE0 Master","IDE0 Slave","IDE1 Master","IDE1 Slave"};
+            HWND *edits[4]={&s->i0m,&s->i0s,&s->i1m,&s->i1s};
+            HWND *browses[4]={&s->i0m_browse,&s->i0s_browse,&s->i1m_browse,&s->i1s_browse};
+            HWND *lab[4]={&s->i0m_label,&s->i0s_label,&s->i1m_label,&s->i1s_label};
+            char *paths[4]={s->cfg.ide0_master,s->cfg.ide0_slave,s->cfg.ide1_master,s->cfg.ide1_slave};
+            int i,j;
+            for(i=0;i<4;i++){
+                int y=145+i*35, kind=0;
+                *lab[i]=add_label(wnd,labels[i],220,y,88);
+                s->types[i]=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,
+                    309,y,83,120,wnd,(HMENU)(INT_PTR)(IDC_STORAGE_TYPE0+i),g_instance,NULL);
+                SendMessageA(s->types[i],CB_ADDSTRING,0,(LPARAM)"Disk");
+                SendMessageA(s->types[i],CB_ADDSTRING,0,(LPARAM)"CD-ROM");
+                for(j=0;j<(int)s->cfg.storage_count;j++){
+                    vm_storage_device_t *d=&s->cfg.storage[j];
+                    if(!strcmp(d->bus,"ide") && d->controller==(unsigned)(i/2) &&
+                       !strcmp(d->unit,(i%2)?"slave":"master")){
+                        kind=!strcmp(d->type,"cdrom")?1:0;
+                        snprintf(paths[i],VM_MACHINE_PATH_MAX,"%s",d->image);break;
+                    }
+                }
+                SendMessageA(s->types[i],CB_SETCURSEL,kind,0);
+                *edits[i]=add_edit(wnd,paths[i],IDC_I0M+i*2,397,y,211);
+                *browses[i]=add_button(wnd,"Browse",IDC_I0M_BROWSE+i*2,612,y,77);
+            }
+        }
+        s->floppy_labels[0]=add_label(wnd,"FD0 (A:)",220,292,88);
+        s->floppy_labels[1]=add_label(wnd,"FD1 (B:)",220,324,88);
+        {
+            int i,j;
+            for(i=0;i<2;i++){
+                char path[VM_MACHINE_PATH_MAX]="";
+                for(j=0;j<(int)s->cfg.storage_count;j++){
+                    vm_storage_device_t *d=&s->cfg.storage[j];
+                    if(!strcmp(d->bus,"floppy") && (!strcmp(d->unit,i?"1":"0") ||
+                        !strcmp(d->unit,i?"b":"a"))){snprintf(path,sizeof(path),"%s",d->image);break;}
+                }
+                s->floppy[i]=add_edit(wnd,path,IDC_FD0+i,309,289+i*32,299);
+                s->floppy_browse[i]=add_button(wnd,"Browse",IDC_FD0_BROWSE+i,612,289+i*32,77);
+            }
+        }
+        s->add_storage=add_label(wnd,"Choose Disk or CD-ROM per IDE slot. Empty path = no device.",220,368,475);
+        s->network_title=add_label(wnd,"Network adapter 0",230,117,290);
+        s->network_enabled=CreateWindowExA(0,"BUTTON","Enable network adapter",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,485,115,210,24,wnd,(HMENU)(INT_PTR)IDC_NETWORK_ENABLED,g_instance,NULL);
+        SendMessageA(s->network_enabled,BM_SETCHECK,(!s->cfg.nic_count || s->cfg.nics[0].connected)?BST_CHECKED:BST_UNCHECKED,0);
+        s->nic0_label=add_label(wnd,"Network identity and transport",230,145,290);
+        s->network_name_label=add_label(wnd,"Network:",230,176,80);
+        s->network_name=add_edit(wnd,s->cfg.nic_count?s->cfg.nics[0].network:"",IDC_NETWORK_NAME,320,173,210);
+        s->network_vni_label=add_label(wnd,"VNI:",540,176,40);
+        snprintf(vni,sizeof(vni),"%u",s->cfg.nic_count?s->cfg.nics[0].vni:0u);
+        s->network_vni=add_edit(wnd,vni,IDC_NETWORK_VNI,578,173,105);
+        s->switch_host_label=add_label(wnd,"Remote:",230,215,85);
+        s->switch_host=add_edit(wnd,s->cfg.switch_host,IDC_SWITCH_HOST,320,212,210);
+        snprintf(port,sizeof(port),"%u",s->cfg.switch_port?s->cfg.switch_port:9999u);
+        s->switch_port_label=add_label(wnd,"Port:",540,215,40);
+        s->switch_port=add_edit(wnd,port,IDC_SWITCH_PORT,578,212,105);
+        s->mac_label=add_label(wnd,"MAC:",230,254,85);
+        s->mac=add_edit(wnd,s->cfg.mac,IDC_MAC,320,251,210);
+        s->network_note=add_label(wnd,"Name is descriptive; VNI separates logical networks (1-16777215).",230,294,465);
+        s->add_nic=add_label(wnd,"VNI 0 retains legacy unsegmented network behavior.",230,326,455);
+
+        s->video_label=add_label(wnd,"Video controller:",230,145,120);
+        s->video_type=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,350,142,280,140,wnd,(HMENU)(INT_PTR)IDC_VIDEO_TYPE,g_instance,NULL);
+        {const char *choices[]={"None","PL111","VirtIO-GPU","Motorola MC6845"};int k,selected=0;for(k=0;k<4;k++){SendMessageA(s->video_type,CB_ADDSTRING,0,(LPARAM)choices[k]);if(s->cfg.video_controller[0]&&!_stricmp(s->cfg.video_controller,choices[k]))selected=k;}SendMessageA(s->video_type,CB_SETCURSEL,selected,0);}
+        add_button(wnd,"Cancel",IDC_CANCEL,535,455,80); add_button(wnd,"Save",IDC_SAVE,625,455,80);
+        editor_show_page(s,0); return 0;
+    }
+    case WM_COMMAND:
+        if(!s) break;
+        if(LOWORD(wp)==IDC_HW_LIST && HIWORD(wp)==LBN_SELCHANGE){ int p=(int)SendMessageA(s->hw_list,LB_GETCURSEL,0,0); if(p>=0) editor_show_page(s,p); return 0; }
+        switch(LOWORD(wp)){
+        case IDC_BIOS_BROWSE: browse_file(wnd,s->bios,"BIOS files\0*.bin;*.rom\0All files\0*.*\0\0"); return 0;
+        case IDC_I0M_BROWSE: case IDC_I0S_BROWSE: case IDC_I1M_BROWSE: case IDC_I1S_BROWSE: {
+            int i=(LOWORD(wp)-IDC_I0M_BROWSE)/2;
+            HWND edits[]={s->i0m,s->i0s,s->i1m,s->i1s};
+            const char *filter=(SendMessageA(s->types[i],CB_GETCURSEL,0,0)==1)
+                ?"ISO images\0*.iso\0All files\0*.*\0\0"
+                :"Disk images\0*.img;*.vdi;*.vhd;*.vmdk;*.bin;*.hdd\0All files\0*.*\0\0";
+            browse_file(wnd,edits[i],filter); return 0;
+        }
+        case IDC_FD0_BROWSE: case IDC_FD1_BROWSE:
+            browse_file(wnd,s->floppy[LOWORD(wp)-IDC_FD0_BROWSE],
+                        "Floppy images\0*.img;*.ima;*.vfd;*.flp\0All files\0*.*\0\0");return 0;
+        case IDC_ADD_NIC: message(wnd,"The collection model is active. Adding a second virtual NIC is enabled in the next network phase.",MB_OK|MB_ICONINFORMATION); return 0;
+        case IDC_CANCEL: DestroyWindow(wnd); return 0;
+        case IDC_SAVE:{
+            char mem[32],cpu[16],port[16],vni_text[24],*end; unsigned long mb,cpus,net_port,network_vni;
+            GetWindowTextA(s->name,s->cfg.name,sizeof(s->cfg.name)); GetWindowTextA(s->memory,mem,sizeof(mem)); GetWindowTextA(s->cpu_count,cpu,sizeof(cpu));
+            GetWindowTextA(s->arch,s->cfg.architecture,sizeof(s->cfg.architecture)); GetWindowTextA(s->icon,s->cfg.icon,sizeof(s->cfg.icon)); GetWindowTextA(s->bios,s->cfg.bios,sizeof(s->cfg.bios));
+            GetWindowTextA(s->i0m,s->cfg.ide0_master,sizeof(s->cfg.ide0_master)); GetWindowTextA(s->i0s,s->cfg.ide0_slave,sizeof(s->cfg.ide0_slave)); GetWindowTextA(s->i1m,s->cfg.ide1_master,sizeof(s->cfg.ide1_master)); GetWindowTextA(s->i1s,s->cfg.ide1_slave,sizeof(s->cfg.ide1_slave));
+            GetWindowTextA(s->switch_host,s->cfg.switch_host,sizeof(s->cfg.switch_host)); GetWindowTextA(s->switch_port,port,sizeof(port)); GetWindowTextA(s->mac,s->cfg.mac,sizeof(s->cfg.mac));
+            if(!s->cfg.name[0]){message(wnd,"Machine name is required.",MB_OK|MB_ICONWARNING);return 0;}
+            mb=strtoul(mem,&end,10); if(end==mem||*end||mb<1||mb>65536ul){message(wnd,"Memory must be between 1 and 65536 MB.",MB_OK|MB_ICONWARNING);return 0;} s->cfg.memory_mb=(unsigned)mb;
+            cpus=strtoul(cpu,&end,10); if(end==cpu||*end||cpus<1||cpus>256ul){message(wnd,"CPU count must be between 1 and 256.",MB_OK|MB_ICONWARNING);return 0;} if(_stricmp(s->cfg.architecture,"t32")==0 && cpus!=1){message(wnd,"T32 currently supports exactly one CPU.",MB_OK|MB_ICONWARNING);return 0;} s->cfg.cpu_count=(unsigned)cpus;
+            net_port=strtoul(port,&end,10); if(end==port||*end||net_port<1||net_port>65535ul){message(wnd,"Switch port must be between 1 and 65535.",MB_OK|MB_ICONWARNING);return 0;} s->cfg.switch_port=(unsigned)net_port;
+            if (!s->cfg.bios[0]) {
+                snprintf(s->cfg.bios, sizeof(s->cfg.bios), "default");
+            }
+            {
+                HWND edits[]={s->i0m,s->i0s,s->i1m,s->i1s};
+                int i;
+                s->cfg.storage_count=0;
+                memset(s->cfg.storage,0,sizeof(s->cfg.storage));
+                for(i=0;i<4;i++){
+                    vm_storage_device_t *d;
+                    char path[VM_MACHINE_PATH_MAX];
+                    GetWindowTextA(edits[i],path,sizeof(path));
+                    if(!path[0])continue;
+                    d=&s->cfg.storage[s->cfg.storage_count++];
+                    snprintf(d->type,sizeof(d->type),"%s",
+                             SendMessageA(s->types[i],CB_GETCURSEL,0,0)==1?"cdrom":"disk");
+                    snprintf(d->bus,sizeof(d->bus),"ide");
+                    d->controller=(unsigned)i/2;
+                    snprintf(d->unit,sizeof(d->unit),"%s",i%2?"slave":"master");
+                    snprintf(d->image,sizeof(d->image),"%s",path);
+                }
+                for(i=0;i<2;i++){
+                    vm_storage_device_t *d;
+                    char path[VM_MACHINE_PATH_MAX];
+                    GetWindowTextA(s->floppy[i],path,sizeof(path));
+                    if(!path[0])continue;
+                    d=&s->cfg.storage[s->cfg.storage_count++];
+                    snprintf(d->type,sizeof(d->type),"floppy");
+                    snprintf(d->bus,sizeof(d->bus),"floppy");
+                    d->controller=0;
+                    snprintf(d->unit,sizeof(d->unit),"%d",i);
+                    snprintf(d->image,sizeof(d->image),"%s",path);
+                }
+            }
+            GetWindowTextA(s->network_vni,vni_text,sizeof(vni_text));
+            network_vni=strtoul(vni_text,&end,10);
+            if(end==vni_text||*end||network_vni>16777215ul){
+                message(wnd,"VNI must be between 0 and 16777215.",MB_OK|MB_ICONWARNING);return 0;
+            }
+            s->cfg.ide_enabled=(SendMessageA(s->ide_enabled,BM_GETCHECK,0,0)==BST_CHECKED);
+            s->cfg.fdc_enabled=(SendMessageA(s->fdc_enabled,BM_GETCHECK,0,0)==BST_CHECKED);
+            {int k=(int)SendMessageA(s->video_type,CB_GETCURSEL,0,0);if(k<=0)s->cfg.video_controller[0]=0;else GetWindowTextA(s->video_type,s->cfg.video_controller,sizeof(s->cfg.video_controller));}
+            vm_machine_config_sync_devices(&s->cfg);
+            if(s->cfg.nic_count==0)s->cfg.nic_count=1;
+            snprintf(s->cfg.nics[0].model,sizeof(s->cfg.nics[0].model),"t3n1");
+            snprintf(s->cfg.nics[0].transport,sizeof(s->cfg.nics[0].transport),"switchyard");
+            snprintf(s->cfg.nics[0].mac,sizeof(s->cfg.nics[0].mac),"%s",s->cfg.mac);
+            snprintf(s->cfg.nics[0].remote,sizeof(s->cfg.nics[0].remote),"%s",s->cfg.switch_host);
+            s->cfg.nics[0].dstport=s->cfg.switch_port;
+            s->cfg.nics[0].vni=(unsigned)network_vni;
+            GetWindowTextA(s->network_name,s->cfg.nics[0].network,sizeof(s->cfg.nics[0].network));
+            s->cfg.nics[0].connected=(SendMessageA(s->network_enabled,BM_GETCHECK,0,0)==BST_CHECKED);
+            s->accepted = 1;
+            DestroyWindow(wnd);
+            return 0;
+        }
+        } break;
+    case WM_DRAWITEM:{ DRAWITEMSTRUCT *di=(DRAWITEMSTRUCT *)lp;
+        if(di->CtlID==IDC_MACHINE_ICON && di->itemID!=(UINT)-1 && di->itemID<ICON_NAME_COUNT){ RECT rc=di->rcItem; COLORREF bg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW); COLORREF fg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHTTEXT):GetSysColor(COLOR_WINDOWTEXT); HBRUSH br=CreateSolidBrush(bg); FillRect(di->hDC,&rc,br);DeleteObject(br); draw_machine_icon(di->hDC,rc.left+3,rc.top+2,20,g_icon_names[di->itemID]); SetBkMode(di->hDC,TRANSPARENT);SetTextColor(di->hDC,fg);{RECT tr={rc.left+29,rc.top,rc.right-2,rc.bottom};DrawTextA(di->hDC,g_icon_names[di->itemID],-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);} return TRUE; }
+        if(di->CtlID==IDC_HW_LIST && di->itemID!=(UINT)-1 && di->itemID<HW_COUNT){ RECT rc=di->rcItem; COLORREF bg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW); COLORREF fg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHTTEXT):GetSysColor(COLOR_WINDOWTEXT); HBRUSH br=CreateSolidBrush(bg);FillRect(di->hDC,&rc,br);DeleteObject(br);draw_hw_icon(di->hDC,rc.left+8,rc.top+7,26,(hw_icon_kind_t)di->itemID);SetBkMode(di->hDC,TRANSPARENT);SetTextColor(di->hDC,fg);{RECT tr={rc.left+45,rc.top,rc.right-4,rc.bottom};DrawTextA(di->hDC,g_hw_names[di->itemID],-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);}if(di->itemState&ODS_FOCUS)DrawFocusRect(di->hDC,&rc);return TRUE; }
+        break; }
+    case WM_MEASUREITEM:{ MEASUREITEMSTRUCT *mi=(MEASUREITEMSTRUCT *)lp; if(mi->CtlID==IDC_MACHINE_ICON){mi->itemHeight=24;return TRUE;} if(mi->CtlID==IDC_HW_LIST){mi->itemHeight=42;return TRUE;} break; }
+    case WM_CTLCOLORSTATIC: {
+        HWND ctl = (HWND)lp;
+        HDC dc = (HDC)wp;
+        RECT rc;
+        if (s && ctl && GetWindowRect(ctl, &rc)) {
+            MapWindowPoints(NULL, wnd, (POINT *)&rc, 2);
+            if (ctl == s->page_box || (rc.left >= 205 && rc.top >= 100 && rc.bottom <= 430)) {
+                SetBkColor(dc, UI_CONTENT_COLOR);
+                return (LRESULT)g_content_brush;
+            }
+        }
+        SetBkColor(dc, UI_SURFACE_COLOR);
+        return (LRESULT)g_main_brush;
+    }
+    case WM_CLOSE: DestroyWindow(wnd); return 0;
+    }
+    return DefWindowProcA(wnd,msg,wp,lp);
+}
+
+static int edit_machine(HWND owner, vm_machine_config_t *cfg, int editing_index)
+{
+    static int registered;
+    WNDCLASSA wc;
+    editor_state_t state;
+    HWND wnd;
+    MSG msg;
+    RECT r;
+    memset(&state, 0, sizeof(state));
+    state.cfg = *cfg;
+    state.editing_index = editing_index;
+    if (!registered) {
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = editor_proc;
+        wc.hInstance = g_instance;
+        wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.hbrBackground = g_main_brush;
+        wc.lpszClassName = "VMManagerEditor";
+        if (!RegisterClassA(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 0;
+        registered = 1;
+    }
+    GetWindowRect(owner, &r);
+    wnd = CreateWindowExA(WS_EX_DLGMODALFRAME, "VMManagerEditor",
+                          editing_index >= 0 ? "Machine Settings" : "New Machine",
+                          WS_CAPTION | WS_SYSMENU,
+                          r.left + 40, r.top + 40, 745, 540,
+                          owner, NULL, g_instance, &state);
+    if (!wnd) return 0;
+    center_window_on_monitor(wnd);
+    EnableWindow(owner, FALSE);
+    ShowWindow(wnd, SW_SHOW);
+    while (IsWindow(wnd) && GetMessageA(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageA(wnd, &msg)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    if (state.accepted) *cfg = state.cfg;
+    return state.accepted;
+}
+
+static void new_machine(void)
+{
+    vm_machine_config_t cfg;
+    char slug[160], filename[192], path[VM_MACHINE_PATH_MAX], err[256];
+    unsigned suffix = 1;
+    vm_machine_config_defaults(&cfg);
+    if (!edit_machine(g_main, &cfg, -1)) return;
+    slugify(cfg.name, slug, sizeof(slug));
+    if (snprintf(filename, sizeof(filename), "%s.ini", slug) >= (int)sizeof(filename) ||
+        !path_join(path, sizeof(path), g_machine_dir, filename)) {
+        message(g_main, "Machine definition path is too long.", MB_OK | MB_ICONERROR);
+        return;
+    }
+    while (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+        if (snprintf(filename, sizeof(filename), "%s-%u.ini", slug, ++suffix) >= (int)sizeof(filename) ||
+            !path_join(path, sizeof(path), g_machine_dir, filename)) {
+            message(g_main, "Machine definition path is too long.", MB_OK | MB_ICONERROR);
+            return;
+        }
+    }
+    if (!vm_machine_config_save(path, &cfg, err, sizeof(err))) { message(g_main, err, MB_OK | MB_ICONERROR); return; }
+    refresh_list();
+}
+
+static void settings_machine(void)
+{
+    int i = selected_index();
+    vm_machine_config_t cfg;
+    char err[256];
+    if (i < 0) return;
+    cfg = g_items[i].cfg;
+    if (!edit_machine(g_main, &cfg, i)) return;
+    if (!vm_machine_config_save(g_items[i].path, &cfg, err, sizeof(err))) { message(g_main, err, MB_OK | MB_ICONERROR); return; }
+    refresh_list();
+}
+
+static void delete_machine(void)
+{
+    int i = selected_index();
+    char prompt[256];
+    if (i < 0) return;
+    snprintf(prompt, sizeof(prompt), "Delete machine definition \"%s\"?\n\nThe attached disk files will not be deleted.", g_items[i].cfg.name);
+    if (MessageBoxA(g_main, prompt, APP_NAME, MB_YESNO | MB_ICONWARNING) != IDYES) return;
+    if (!DeleteFileA(g_items[i].path)) { message(g_main, "Could not delete the machine definition.", MB_OK | MB_ICONERROR); return; }
+    refresh_list();
+}
+
+static void start_machine(void)
+{
+    int i = selected_index();
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    char command[VM_MACHINE_PATH_MAX + 64];
+    char error_text[512];
+
+    if (i < 0) return;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    if (_stricmp(g_items[i].cfg.architecture, "arm7") == 0)
+        snprintf(command, sizeof(command), "arm7-runx --machine \"%s\" --run", g_items[i].path);
+    else if (_stricmp(g_items[i].cfg.architecture, "t32") == 0)
+        snprintf(command, sizeof(command), "t32-runx --machine \"%s\" --run", g_items[i].path);
+    else if (_stricmp(g_items[i].cfg.architecture, "x86") == 0)
+        snprintf(command, sizeof(command), "x86-runx --machine \"%s\" --run", g_items[i].path);
+    else if (_stricmp(g_items[i].cfg.architecture, "aarch64") == 0)
+        snprintf(command, sizeof(command), "aarch64-runx --machine \"%s\" --run", g_items[i].path);
+    else {
+        message(g_main, "Unsupported machine architecture.", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    if (!CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        snprintf(error_text, sizeof(error_text),
+                 "Could not start the architecture runner.\n\nWindows error: %lu\n\n"
+                 "Make sure the selected *-runx executable is installed on PATH.",
+                 (unsigned long)GetLastError());
+        message(g_main, error_text, MB_OK | MB_ICONERROR);
+        return;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
+static LRESULT CALLBACK main_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)lp;
+    switch (msg) {
+    case WM_CREATE:
+        add_button(wnd, "New", IDC_NEW, 10, 10, 82);
+        add_button(wnd, "Settings", IDC_SETTINGS, 100, 10, 82);
+        add_button(wnd, "Delete", IDC_DELETE, 190, 10, 82);
+        add_button(wnd, "Start", IDC_START, 280, 10, 82);
+        g_list = CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", "",
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL,
+                                 10, 48, 470, 300, wnd, (HMENU)(INT_PTR)IDC_MACHINE_LIST, g_instance, NULL);
+        refresh_list();
+        return 0;
+    case WM_SIZE:
+        if (g_list) MoveWindow(g_list, 10, 48, LOWORD(lp) - 20, HIWORD(lp) - 58, TRUE);
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDC_NEW: new_machine(); return 0;
+        case IDC_SETTINGS: settings_machine(); return 0;
+        case IDC_DELETE: delete_machine(); return 0;
+        case IDC_START: start_machine(); return 0;
+        case IDC_MACHINE_LIST:
+            if (HIWORD(wp) == LBN_DBLCLK) settings_machine();
+            return 0;
+        }
+        break;
+    case WM_MEASUREITEM:
+        if (((MEASUREITEMSTRUCT *)lp)->CtlID == IDC_MACHINE_LIST) {
+            ((MEASUREITEMSTRUCT *)lp)->itemHeight = 42;
+            return TRUE;
+        }
+        break;
+    case WM_DRAWITEM: {
+        DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT *)lp;
+        if (di->CtlID == IDC_MACHINE_LIST && di->itemID != (UINT)-1 && di->itemID < g_item_count) {
+            RECT rc = di->rcItem;
+            COLORREF bg = (di->itemState & ODS_SELECTED) ? GetSysColor(COLOR_HIGHLIGHT) : GetSysColor(COLOR_WINDOW);
+            COLORREF fg = (di->itemState & ODS_SELECTED) ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetSysColor(COLOR_WINDOWTEXT);
+            HBRUSH br = CreateSolidBrush(bg);
+            FillRect(di->hDC, &rc, br); DeleteObject(br);
+            draw_machine_icon(di->hDC, rc.left + 6, rc.top + 5, 32, g_items[di->itemID].cfg.icon);
+            SetBkMode(di->hDC, TRANSPARENT); SetTextColor(di->hDC, fg);
+            { RECT tr = { rc.left + 46, rc.top, rc.right - 4, rc.bottom }; DrawTextA(di->hDC, g_items[di->itemID].cfg.name, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS); }
+            if (di->itemState & ODS_FOCUS) DrawFocusRect(di->hDC, &rc);
+            return TRUE;
+        }
+        break;
+    }
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcA(wnd, msg, wp, lp);
+}
+
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, int show)
+{
+    WNDCLASSA wc;
+    MSG msg;
+    (void)previous; (void)command_line;
+    g_instance = instance;
+    if (!init_machine_dir()) {
+        message(NULL, "Could not create %USERPROFILE%\\.vmmanager\\machines.", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = main_proc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    g_main_brush = CreateSolidBrush(UI_SURFACE_COLOR);
+    g_content_brush = CreateSolidBrush(UI_CONTENT_COLOR);
+    wc.hbrBackground = g_main_brush;
+    wc.lpszClassName = "VMManagerMain";
+    if (!RegisterClassA(&wc)) return 1;
+    g_main = CreateWindowExA(0, wc.lpszClassName, APP_NAME " " APP_VERSION,
+                             WS_OVERLAPPEDWINDOW,
+                             CW_USEDEFAULT, CW_USEDEFAULT, 510, 410,
+                             NULL, NULL, instance, NULL);
+    if (!g_main) return 1;
+    center_window_on_monitor(g_main);
+    ShowWindow(g_main, show);
+    UpdateWindow(g_main);
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+    if (g_content_brush) DeleteObject(g_content_brush);
+    if (g_main_brush) DeleteObject(g_main_brush);
+    return (int)msg.wParam;
+}
