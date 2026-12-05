@@ -2,7 +2,7 @@
 
 [![Windows build](https://github.com/tlh45342/vm-manager/actions/workflows/windows-build.yml/badge.svg)](https://github.com/tlh45342/vm-manager/actions/workflows/windows-build.yml)
 
-Windows GUI machine launcher for native T32, ARM7, and x86 virtual machines,
+Windows GUI machine launcher for native T32, ARM7, AArch64, and x86 virtual machines,
 with QEMU support for x86 (i386) and x86-64 guests.
 
 Machine definitions live in `%USERPROFILE%\.vmmanager\machines\*.ini`.
@@ -15,6 +15,7 @@ Architecture runners:
 
 - `t32` -> `t32-runx --machine <definition.ini> --run`
 - `arm7` -> `arm7-runx --machine <definition.ini> --run`
+- `aarch64` -> `aarch64-runx --machine <definition.ini> --run`
 - `x86` -> `x86-runx --machine <definition.ini> --run`
 
 `--machine` loads/configures the selected VM definition. `--run` tells the runner
