@@ -42,16 +42,12 @@ See [QEMU integration notes](docs/qemu-0.0.13.md) for additional details.
 
 ## Automated Windows builds
 
-GitHub Actions builds and tests VM Manager on Windows. Download the
+GitHub Actions builds VM Manager on Windows. Download the
 `vm-manager-windows-x64` artifact from a successful [workflow run](https://github.com/tlh45342/vm-manager/actions/workflows/windows-build.yml).
 
 ## Build
 
     make
-
-## Test
-
-    make test-config
 
 ## Install
 
