@@ -51,6 +51,7 @@ void vm_machine_config_defaults(vm_machine_config_t *cfg)
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
     cfg->cpu_count = 1u;
+    copy_value(cfg->emulator,sizeof(cfg->emulator),"native");
     cfg->ide_enabled = 1;
     cfg->fdc_enabled = 1;
     cfg->memory_mb = 256u;
@@ -68,6 +69,7 @@ int vm_machine_config_load(const char *path, vm_machine_config_t *cfg,char *erro
         if(*p=='['){char *r=strchr(p+1,']');if(!r)continue;*r='\0';copy_value(section,sizeof(section),trim(p+1));continue;}
         eq=strchr(p,'=');if(!eq)continue;*eq='\0';key=trim(p);value=trim(eq+1);
         if(!strcmp(section,"machine")){ if(!strcmp(key,"name"))copy_value(cfg->name,sizeof(cfg->name),value); else if(!strcmp(key,"architecture"))copy_value(cfg->architecture,sizeof(cfg->architecture),value); else if(!strcmp(key,"memory"))cfg->memory_mb=parse_u(value,cfg->memory_mb,65536u); else if(!strcmp(key,"cpus"))cfg->cpu_count=parse_u(value,cfg->cpu_count,256u); }
+        else if(!strcmp(section,"emulator")){if(!strcmp(key,"engine"))copy_value(cfg->emulator,sizeof(cfg->emulator),value);else if(!strcmp(key,"snapshot"))cfg->snapshot=!strcmp(value,"1");else if(!strcmp(key,"no_reboot"))cfg->no_reboot=!strcmp(value,"1");else if(!strcmp(key,"no_shutdown"))cfg->no_shutdown=!strcmp(value,"1");}
         else if(!strcmp(section,"controllers")){if(!strcmp(key,"ide")){saw_ide=1;cfg->ide_enabled=(!strcmp(value,"yes")||!strcmp(value,"1"));}else if(!strcmp(key,"fdc")){saw_fdc=1;cfg->fdc_enabled=(!strcmp(value,"yes")||!strcmp(value,"1"));}}
         else if(!strcmp(section,"video")){if(!strcmp(key,"controller"))copy_value(cfg->video_controller,sizeof(cfg->video_controller),value);}
         else if(!strcmp(section,"cpu")){ if(!strcmp(key,"count"))cfg->cpu_count=parse_u(value,cfg->cpu_count,256u); }
@@ -117,6 +119,7 @@ int vm_machine_config_save(const char *path,const vm_machine_config_t *cfg,char 
     fp=fopen(path,"wb");if(!fp){char msg[256];snprintf(msg,sizeof(msg),"cannot write configuration: %s",strerror(errno));set_error(error,error_size,msg);return 0;}
     /* Keep legacy sections during the migration so existing runners launch unchanged. */
     fprintf(fp,"[machine]\nname=%s\narchitecture=%s\nmemory=%u\ncpus=%u\n\n[display]\nicon=%s\n\n[firmware]\nbios=%s\n\n",cfg->name,cfg->architecture[0]?cfg->architecture:"t32",cfg->memory_mb,cfg->cpu_count?cfg->cpu_count:1u,cfg->icon[0]?cfg->icon:"t32",cfg->bios[0]?cfg->bios:"default");
+    fprintf(fp,"[emulator]\nengine=%s\nsnapshot=%d\nno_reboot=%d\nno_shutdown=%d\n\n",cfg->emulator[0]?cfg->emulator:"native",cfg->snapshot,cfg->no_reboot,cfg->no_shutdown);
     if(cfg->ide_enabled)fprintf(fp,"[ide0]\nmaster=%s\nslave=%s\n\n[ide1]\nmaster=%s\nslave=%s\n\n",cfg->ide0_master,cfg->ide0_slave,cfg->ide1_master,cfg->ide1_slave);
     if(cfg->ide_enabled||cfg->fdc_enabled)fprintf(fp,"[controllers]\n%s%s\n",cfg->ide_enabled?"ide=yes\n":"",cfg->fdc_enabled?"fdc=yes\n":"");
     if(cfg->video_controller[0])fprintf(fp,"[video]\ncontroller=%s\n\n",cfg->video_controller);

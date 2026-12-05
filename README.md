@@ -1,6 +1,7 @@
-# VM Manager 0.0.6
+# VM Manager
 
-Windows GUI machine launcher for T32, ARM7, and x86 virtual machines.
+Windows GUI machine launcher for native T32, ARM7, and x86 virtual machines,
+with QEMU support for x86 (i386) and x86-64 guests.
 
 Machine definitions live in `%USERPROFILE%\.vmmanager\machines\*.ini`.
 
@@ -16,6 +17,26 @@ Architecture runners:
 
 `--machine` loads/configures the selected VM definition. `--run` tells the runner
 to begin execution after successful initialization.
+
+## QEMU support
+
+Select **QEMU** on the Emulator page to launch a PC-compatible virtual machine
+using `qemu-system-i386` or `qemu-system-x86_64`. QEMU must be installed and
+its executable available to VM Manager.
+
+The initial QEMU profile supports:
+
+- x86 and x86-64 guest architectures.
+- Configurable memory and CPU count.
+- IDE hard disks and CD-ROM ISO images.
+- Disk image format selection inferred from the file extension.
+- Optional snapshot, no-reboot and no-shutdown settings.
+
+Existing machine definitions default to the native emulator. QEMU networking
+is currently disabled; floppy, custom BIOS and video mapping are not yet
+supported by the QEMU profile.
+
+See [QEMU integration notes](docs/qemu-0.0.13.md) for additional details.
 
 ## Build
 

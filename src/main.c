@@ -11,7 +11,7 @@
 #include "machine_config.h"
 
 #define APP_NAME "VM Manager"
-#define APP_VERSION "0.0.12"
+#define APP_VERSION "0.0.14"
 
 #define IDC_MACHINE_LIST 1001
 #define IDC_NEW 1002
@@ -74,6 +74,7 @@ typedef struct editor_state {
     HWND wnd;
     HWND name, arch, icon, bios, bios_browse;
     HWND hw_list, page_box;
+    HWND engine_label, engine, snapshot, no_reboot, no_shutdown;
     HWND cpu_label, cpu_count, cpu_note;
     HWND mem_label, memory, mem_note;
     HWND storage_title, i0m_label, i0m, i0m_browse, i0s_label, i0s, i0s_browse;
@@ -297,6 +298,49 @@ static int has_ini_suffix(const char *name)
     return n >= 4 && _stricmp(name + n - 4, ".ini") == 0;
 }
 
+static void swap_items(unsigned a,unsigned b)
+{
+    machine_item_t tmp=g_items[a];g_items[a]=g_items[b];g_items[b]=tmp;
+}
+static void load_order(void)
+{
+    char path[VM_MACHINE_PATH_MAX],line[VM_MACHINE_PATH_MAX+4];
+    unsigned pos=0,j;FILE *fp;
+    if(!path_join(path,sizeof(path),g_machine_dir,"order.txt"))return;
+    fp=fopen(path,"r");if(!fp)return;
+    while(pos<g_item_count&&fgets(line,sizeof(line),fp)){
+        line[strcspn(line,"\r\n")]=0;
+        for(j=pos;j<g_item_count;j++)if(!_stricmp(line,g_items[j].path)){
+            for(;j>pos;j--)swap_items(j,j-1);
+            pos++;break;
+        }
+    }
+    fclose(fp);
+}
+static int save_order(void)
+{
+    char path[VM_MACHINE_PATH_MAX],tmp[VM_MACHINE_PATH_MAX];unsigned i;FILE *fp;
+    if(!path_join(path,sizeof(path),g_machine_dir,"order.txt")||!path_join(tmp,sizeof(tmp),g_machine_dir,"order.tmp"))return 0;
+    fp=fopen(tmp,"w");if(!fp)return 0;
+    for(i=0;i<g_item_count;i++)if(fprintf(fp,"%s\n",g_items[i].path)<0){fclose(fp);DeleteFileA(tmp);return 0;}
+    if(fclose(fp)!=0){DeleteFileA(tmp);return 0;}
+    return MoveFileExA(tmp,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+}
+static void render_items(int selected)
+{
+    unsigned i;
+    SendMessageA(g_list,LB_RESETCONTENT,0,0);
+    for(i=0;i<g_item_count;i++)SendMessageA(g_list,LB_ADDSTRING,0,(LPARAM)g_items[i].cfg.name);
+    SendMessageA(g_list,LB_SETCURSEL,selected,0);
+}
+static void move_item(int from,int to)
+{
+    int i;
+    if(from<0||to<0||(unsigned)from>=g_item_count||(unsigned)to>=g_item_count||from==to)return;
+    for(i=from;i!=to;){int next=i+(to>i?1:-1);swap_items(i,next);i=next;}
+    if(!save_order()){for(i=to;i!=from;){int next=i+(from>i?1:-1);swap_items(i,next);i=next;}message(g_main,"Could not save machine order.",MB_OK|MB_ICONERROR);return;}
+    render_items(to);
+}
 static void refresh_list(void)
 {
     WIN32_FIND_DATAA fd;
@@ -319,11 +363,12 @@ static void refresh_list(void)
             item = &g_items[g_item_count];
             if (!path_join(item->path, sizeof(item->path), g_machine_dir, fd.cFileName)) continue;
             if (!vm_machine_config_load(item->path, &item->cfg, err, sizeof(err))) continue;
-            SendMessageA(g_list, LB_ADDSTRING, 0, (LPARAM)item->cfg.name);
             ++g_item_count;
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
+    load_order();
+    render_items(-1);
     if (g_item_count) {
         if (keep < 0 || (unsigned)keep >= g_item_count) keep = 0;
         SendMessageA(g_list, LB_SETCURSEL, (WPARAM)keep, 0);
@@ -386,8 +431,8 @@ static HWND add_button(HWND w, const char *text, int id, int x, int y, int width
                            x, y, width, 25, w, (HMENU)(INT_PTR)id, g_instance, NULL);
 }
 
-static const char *g_hw_names[] = { "CPU", "Memory", "Storage", "Network", "Video" };
-#define HW_COUNT 5
+static const char *g_hw_names[] = { "CPU", "Memory", "Storage", "Network", "Video", "Emulator" };
+#define HW_COUNT 6
 #define IDC_HW_LIST 2100
 #define IDC_CPU_COUNT 2101
 #define IDC_ADD_STORAGE 2102
@@ -445,7 +490,9 @@ static void editor_show_page(editor_state_t *s, int page)
     HWND net[] = { s->network_title, s->nic0_label, s->switch_host_label, s->switch_host, s->switch_port_label, s->switch_port,
                    s->mac_label, s->mac, s->network_note, s->add_nic, s->network_enabled, s->network_name_label, s->network_name, s->network_vni_label, s->network_vni };
     HWND video[]={s->video_label,s->video_type};
+    HWND em[]={s->engine_label,s->engine,s->snapshot,s->no_reboot,s->no_shutdown};
     size_t i;
+    for(i=0;i<sizeof(em)/sizeof(em[0]);i++)show_control(em[i],page==5);
     for(i=0;i<sizeof(video)/sizeof(video[0]);i++)show_control(video[i],page==4);
     for(i=0;i<sizeof(cpu)/sizeof(cpu[0]);i++) show_control(cpu[i], page==0);
     for(i=0;i<sizeof(mem)/sizeof(mem[0]);i++) show_control(mem[i], page==1);
@@ -464,7 +511,8 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         add_label(wnd,"Machine name:",18,18,100); s->name=add_edit(wnd,s->cfg.name,IDC_NAME,120,15,300);
         add_label(wnd,"Architecture:",440,18,85); s->arch=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,525,15,180,120,wnd,(HMENU)(INT_PTR)IDC_ARCH,g_instance,NULL);
         SendMessageA(s->arch,CB_ADDSTRING,0,(LPARAM)"t32"); SendMessageA(s->arch,CB_ADDSTRING,0,(LPARAM)"arm7"); SendMessageA(s->arch,CB_ADDSTRING,0,(LPARAM)"x86"); SendMessageA(s->arch,CB_ADDSTRING,0,(LPARAM)"aarch64");
-        SendMessageA(s->arch,CB_SETCURSEL,(WPARAM)(_stricmp(s->cfg.architecture,"arm7")==0?1:(_stricmp(s->cfg.architecture,"x86")==0?2:(_stricmp(s->cfg.architecture,"aarch64")==0?3:0))),0);
+        SendMessageA(s->arch,CB_ADDSTRING,0,(LPARAM)"x86-64");
+        SendMessageA(s->arch,CB_SETCURSEL,(WPARAM)(_stricmp(s->cfg.architecture,"x86-64")==0?4:(_stricmp(s->cfg.architecture,"arm7")==0?1:(_stricmp(s->cfg.architecture,"x86")==0?2:(_stricmp(s->cfg.architecture,"aarch64")==0?3:0)))),0);
         add_label(wnd,"Machine icon:",18,55,100); s->icon=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS,120,52,180,252,wnd,(HMENU)(INT_PTR)IDC_MACHINE_ICON,g_instance,NULL);
         { size_t i; for(i=0;i<ICON_NAME_COUNT;i++) SendMessageA(s->icon,CB_ADDSTRING,0,(LPARAM)g_icon_names[i]); }
         SendMessageA(s->icon,CB_SETMINVISIBLE,8,0);
@@ -548,6 +596,13 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         s->video_label=add_label(wnd,"Video controller:",230,145,120);
         s->video_type=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,350,142,280,140,wnd,(HMENU)(INT_PTR)IDC_VIDEO_TYPE,g_instance,NULL);
         {const char *choices[]={"None","PL111","VirtIO-GPU","Motorola MC6845"};int k,selected=0;for(k=0;k<4;k++){SendMessageA(s->video_type,CB_ADDSTRING,0,(LPARAM)choices[k]);if(s->cfg.video_controller[0]&&!_stricmp(s->cfg.video_controller,choices[k]))selected=k;}SendMessageA(s->video_type,CB_SETCURSEL,selected,0);}
+        s->engine_label=add_label(wnd,"Emulator:",230,145,110);
+        s->engine=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,350,142,220,100,wnd,(HMENU)2110,g_instance,NULL);
+        SendMessageA(s->engine,CB_ADDSTRING,0,(LPARAM)"native");SendMessageA(s->engine,CB_ADDSTRING,0,(LPARAM)"qemu");SendMessageA(s->engine,CB_SETCURSEL,!strcmp(s->cfg.emulator,"qemu"),0);
+        s->snapshot=CreateWindowExA(0,"BUTTON","Snapshot mode (temporary writes)",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,230,190,350,24,wnd,NULL,g_instance,NULL);
+        s->no_reboot=CreateWindowExA(0,"BUTTON","Prevent automatic reboot",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,230,225,350,24,wnd,NULL,g_instance,NULL);
+        s->no_shutdown=CreateWindowExA(0,"BUTTON","Prevent automatic shutdown",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,230,260,350,24,wnd,NULL,g_instance,NULL);
+        SendMessageA(s->snapshot,BM_SETCHECK,s->cfg.snapshot?BST_CHECKED:BST_UNCHECKED,0);SendMessageA(s->no_reboot,BM_SETCHECK,s->cfg.no_reboot?BST_CHECKED:BST_UNCHECKED,0);SendMessageA(s->no_shutdown,BM_SETCHECK,s->cfg.no_shutdown?BST_CHECKED:BST_UNCHECKED,0);
         add_button(wnd,"Cancel",IDC_CANCEL,535,455,80); add_button(wnd,"Save",IDC_SAVE,625,455,80);
         editor_show_page(s,0); return 0;
     }
@@ -575,6 +630,10 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             GetWindowTextA(s->arch,s->cfg.architecture,sizeof(s->cfg.architecture)); GetWindowTextA(s->icon,s->cfg.icon,sizeof(s->cfg.icon)); GetWindowTextA(s->bios,s->cfg.bios,sizeof(s->cfg.bios));
             GetWindowTextA(s->i0m,s->cfg.ide0_master,sizeof(s->cfg.ide0_master)); GetWindowTextA(s->i0s,s->cfg.ide0_slave,sizeof(s->cfg.ide0_slave)); GetWindowTextA(s->i1m,s->cfg.ide1_master,sizeof(s->cfg.ide1_master)); GetWindowTextA(s->i1s,s->cfg.ide1_slave,sizeof(s->cfg.ide1_slave));
             GetWindowTextA(s->switch_host,s->cfg.switch_host,sizeof(s->cfg.switch_host)); GetWindowTextA(s->switch_port,port,sizeof(port)); GetWindowTextA(s->mac,s->cfg.mac,sizeof(s->cfg.mac));
+            GetWindowTextA(s->engine,s->cfg.emulator,sizeof(s->cfg.emulator));
+            s->cfg.snapshot=SendMessageA(s->snapshot,BM_GETCHECK,0,0)==BST_CHECKED;
+            s->cfg.no_reboot=SendMessageA(s->no_reboot,BM_GETCHECK,0,0)==BST_CHECKED;
+            s->cfg.no_shutdown=SendMessageA(s->no_shutdown,BM_GETCHECK,0,0)==BST_CHECKED;
             if(!s->cfg.name[0]){message(wnd,"Machine name is required.",MB_OK|MB_ICONWARNING);return 0;}
             mb=strtoul(mem,&end,10); if(end==mem||*end||mb<1||mb>65536ul){message(wnd,"Memory must be between 1 and 65536 MB.",MB_OK|MB_ICONWARNING);return 0;} s->cfg.memory_mb=(unsigned)mb;
             cpus=strtoul(cpu,&end,10); if(end==cpu||*end||cpus<1||cpus>256ul){message(wnd,"CPU count must be between 1 and 256.",MB_OK|MB_ICONWARNING);return 0;} if(_stricmp(s->cfg.architecture,"t32")==0 && cpus!=1){message(wnd,"T32 currently supports exactly one CPU.",MB_OK|MB_ICONWARNING);return 0;} s->cfg.cpu_count=(unsigned)cpus;
@@ -752,14 +811,38 @@ static void start_machine(void)
     int i = selected_index();
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
-    char command[VM_MACHINE_PATH_MAX + 64];
+    char command[VM_MACHINE_PATH_MAX * 12];
     char error_text[512];
 
     if (i < 0) return;
     memset(&si, 0, sizeof(si));
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
-    if (_stricmp(g_items[i].cfg.architecture, "arm7") == 0)
+    if (!strcmp(g_items[i].cfg.emulator,"qemu")) {
+        const vm_machine_config_t *c=&g_items[i].cfg;
+        unsigned j;
+        size_t n;
+        const char *exe=!strcmp(c->architecture,"x86-64")?"qemu-system-x86_64":!strcmp(c->architecture,"x86")?"qemu-system-i386":NULL;
+        if(!exe){message(g_main,"QEMU currently supports x86 and x86-64 only.",MB_OK|MB_ICONERROR);return;}
+        snprintf(command,sizeof(command),"%s -machine pc -m %uM -smp %u -nic none%s%s%s",exe,c->memory_mb,c->cpu_count,c->snapshot?" -snapshot":"",c->no_reboot?" -no-reboot":"",c->no_shutdown?" -no-shutdown":"");
+        for(j=0;j<c->storage_count;j++){
+            const vm_storage_device_t *d=&c->storage[j];
+            const char *ext=strrchr(d->image,'.'),*fmt="raw";
+            int k;
+            if(!d->image[0])continue;
+            if(strcmp(d->bus,"ide")||!c->ide_enabled){if(!strcmp(d->bus,"floppy")&&c->fdc_enabled){message(g_main,"QEMU floppy support is not yet implemented.",MB_OK|MB_ICONERROR);return;}continue;}
+            if(strpbrk(d->image,"\",\r\n")){message(g_main,"Unsupported character in disk path.",MB_OK|MB_ICONERROR);return;}
+            if(ext&&!_stricmp(ext,".vhd"))fmt="vpc";
+            else if(ext&&!_stricmp(ext,".vdi"))fmt="vdi";
+            else if(ext&&!_stricmp(ext,".vmdk"))fmt="vmdk";
+            else if(ext&&!_stricmp(ext,".qcow2"))fmt="qcow2";
+            else if(!ext||(_stricmp(ext,".img")&&_stricmp(ext,".raw")&&_stricmp(ext,".iso")&&_stricmp(ext,".bin")&&_stricmp(ext,".hdd"))){message(g_main,"Unknown QEMU disk format.",MB_OK|MB_ICONERROR);return;}
+            n=strlen(command);
+            k=snprintf(command+n,sizeof(command)-n," -drive \"file=%s,format=%s,if=ide,index=%u,media=%s\"",d->image,fmt,d->controller*2u+(!strcmp(d->unit,"slave")),!strcmp(d->type,"cdrom")?"cdrom":"disk");
+            if(k<0||(size_t)k>=sizeof(command)-n){message(g_main,"QEMU command too long.",MB_OK|MB_ICONERROR);return;}
+        }
+    }
+    else if (_stricmp(g_items[i].cfg.architecture, "arm7") == 0)
         snprintf(command, sizeof(command), "arm7-runx --machine \"%s\" --run", g_items[i].path);
     else if (_stricmp(g_items[i].cfg.architecture, "t32") == 0)
         snprintf(command, sizeof(command), "t32-runx --machine \"%s\" --run", g_items[i].path);
@@ -772,7 +855,9 @@ static void start_machine(void)
         return;
     }
 
-    if (!CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+    if (!CreateProcessA(NULL, command, NULL, NULL, FALSE,
+                        !strcmp(g_items[i].cfg.emulator,"qemu") ? CREATE_NO_WINDOW : 0,
+                        NULL, NULL, &si, &pi)) {
         snprintf(error_text, sizeof(error_text),
                  "Could not start the architecture runner.\n\nWindows error: %lu\n\n"
                  "Make sure the selected *-runx executable is installed on PATH.",
@@ -793,6 +878,8 @@ static LRESULT CALLBACK main_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         add_button(wnd, "Settings", IDC_SETTINGS, 100, 10, 82);
         add_button(wnd, "Delete", IDC_DELETE, 190, 10, 82);
         add_button(wnd, "Start", IDC_START, 280, 10, 82);
+        add_button(wnd, "Up", 1006, 370, 10, 52);
+        add_button(wnd, "Down", 1007, 428, 10, 52);
         g_list = CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", "",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL,
                                  10, 48, 470, 300, wnd, (HMENU)(INT_PTR)IDC_MACHINE_LIST, g_instance, NULL);
@@ -807,6 +894,8 @@ static LRESULT CALLBACK main_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDC_SETTINGS: settings_machine(); return 0;
         case IDC_DELETE: delete_machine(); return 0;
         case IDC_START: start_machine(); return 0;
+        case 1006: move_item(selected_index(),selected_index()-1);return 0;
+        case 1007: move_item(selected_index(),selected_index()+1);return 0;
         case IDC_MACHINE_LIST:
             if (HIWORD(wp) == LBN_DBLCLK) settings_machine();
             return 0;

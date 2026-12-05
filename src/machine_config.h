@@ -33,6 +33,8 @@ typedef struct vm_network_device {
 typedef struct vm_machine_config {
     char name[VM_MACHINE_NAME_MAX];
     char architecture[16];
+    char emulator[16];
+    int snapshot, no_reboot, no_shutdown;
     unsigned memory_mb;
     char icon[VM_MACHINE_ICON_MAX];
     char bios[VM_MACHINE_PATH_MAX];
