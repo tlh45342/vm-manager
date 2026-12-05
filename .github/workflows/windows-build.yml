@@ -3,6 +3,7 @@ name: Windows build
 on:
   push:
     branches: [main]
+    tags: [v*]
   pull_request:
   workflow_dispatch:
 
@@ -35,3 +36,33 @@ jobs:
             README.md
             LICENSE
           if-no-files-found: error
+      - name: Package tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Makefile -Pattern '^VERSION := (.+)$').Matches[0].Groups[1].Value.Trim()
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "Tag does not match Makefile version" }
+          if (-not (Select-String -Path src/main.c -SimpleMatch ('#define APP_VERSION "' + $version + '"'))) { throw "Application version mismatch" }
+          Compress-Archive -Path bin/vm-manager.exe,README.md,LICENSE,docs/USER-GUIDE.md -DestinationPath "vm-manager-$version-windows-x64.zip"
+      - name: Upload release package
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-package
+          path: vm-manager-*-windows-x64.zip
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-package
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" vm-manager-*-windows-x64.zip --verify-tag --generate-notes --title "VM Manager $GITHUB_REF_NAME"
