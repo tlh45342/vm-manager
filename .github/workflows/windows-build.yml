@@ -1,0 +1,37 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-make
+          update: true
+      - name: Build and test
+        shell: cmd
+        run: |
+          set "PATH=${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;%PATH%"
+          where gcc
+          mingw32-make SHELL=cmd.exe all test-config
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-manager-windows-x64
+          path: |
+            bin/vm-manager.exe
+            README.md
+            LICENSE
+          if-no-files-found: error

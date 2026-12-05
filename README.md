@@ -1,5 +1,7 @@
 # VM Manager
 
+[![Windows build](https://github.com/tlh45342/vm-manager/actions/workflows/windows-build.yml/badge.svg)](https://github.com/tlh45342/vm-manager/actions/workflows/windows-build.yml)
+
 Windows GUI machine launcher for native T32, ARM7, and x86 virtual machines,
 with QEMU support for x86 (i386) and x86-64 guests.
 
@@ -37,6 +39,11 @@ is currently disabled; floppy, custom BIOS and video mapping are not yet
 supported by the QEMU profile.
 
 See [QEMU integration notes](docs/qemu-0.0.13.md) for additional details.
+
+## Automated Windows builds
+
+GitHub Actions builds and tests VM Manager on Windows. Download the
+`vm-manager-windows-x64` artifact from a successful [workflow run](https://github.com/tlh45342/vm-manager/actions/workflows/windows-build.yml).
 
 ## Build
 
