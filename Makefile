@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := all
 PROJECT := vm-manager
-VERSION := 0.0.14
+VERSION := 0.0.21
 SRC_DIR := src
 MACHINE_CONFIG := $(SRC_DIR)
 BUILD_DIR := build

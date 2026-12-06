@@ -11,7 +11,7 @@
 #include "machine_config.h"
 
 #define APP_NAME "VM Manager"
-#define APP_VERSION "0.0.14"
+#define APP_VERSION "0.0.21"
 
 #define IDC_MACHINE_LIST 1001
 #define IDC_NEW 1002
@@ -74,7 +74,7 @@ typedef struct editor_state {
     HWND wnd;
     HWND name, arch, icon, bios, bios_browse;
     HWND hw_list, page_box;
-    HWND engine_label, engine, snapshot, no_reboot, no_shutdown;
+    HWND engine_label, engine, snapshot, no_reboot, no_shutdown, xcp, esxi, tcg, host_label, host_mode, host_address, host_address_label, vnc_enable, vnc_port, vnc_port_label, vnc_bind, vnc_bind_label;
     HWND cpu_label, cpu_count, cpu_note;
     HWND mem_label, memory, mem_note;
     HWND storage_title, i0m_label, i0m, i0m_browse, i0s_label, i0s, i0s_browse;
@@ -431,14 +431,14 @@ static HWND add_button(HWND w, const char *text, int id, int x, int y, int width
                            x, y, width, 25, w, (HMENU)(INT_PTR)id, g_instance, NULL);
 }
 
-static const char *g_hw_names[] = { "CPU", "Memory", "Storage", "Network", "Video", "Emulator" };
-#define HW_COUNT 6
+static const char *g_hw_names[] = { "Emulator", "CPU", "Memory", "Storage", "Network", "Graphics", "Console" };
+#define HW_COUNT 7
 #define IDC_HW_LIST 2100
 #define IDC_CPU_COUNT 2101
 #define IDC_ADD_STORAGE 2102
 #define IDC_ADD_NIC 2103
 
-typedef enum hw_icon_kind { HW_CPU, HW_MEMORY, HW_STORAGE, HW_NETWORK, HW_DISK, HW_CDROM, HW_NIC, HW_VIDEO } hw_icon_kind_t;
+typedef enum hw_icon_kind { HW_CPU, HW_MEMORY, HW_STORAGE, HW_NETWORK, HW_DISK, HW_CDROM, HW_NIC, HW_VIDEO, HW_EMULATOR, HW_CONSOLE } hw_icon_kind_t;
 
 static void draw_hw_icon(HDC dc, int x, int y, int size, hw_icon_kind_t kind)
 {
@@ -448,7 +448,19 @@ static void draw_hw_icon(HDC dc, int x, int y, int size, hw_icon_kind_t kind)
     COLORREF ink = RGB(65, 72, 80), fill = RGB(220, 226, 232), accent = RGB(64, 132, 196);
     pen = CreatePen(PS_SOLID, 2, ink); oldpen = (HPEN)SelectObject(dc, pen);
     br = CreateSolidBrush(fill); oldbrush = (HBRUSH)SelectObject(dc, br);
-    if (kind == HW_CPU) {
+    if (kind == HW_EMULATOR) {
+        fill_rect_color(dc,x+2,y+3,x+size-2,y+size/2,RGB(150,112,197));
+        Rectangle(dc,x+2,y+size/2,x+size/2,y+size-3);
+        Rectangle(dc,x+size/2+2,y+size/2,x+size-2,y+size-3);
+        MoveToEx(dc,x+size/2,y+5,NULL); LineTo(dc,x+size/2,y+size/2-2);
+    } else if (kind == HW_CONSOLE) {
+        Rectangle(dc,x+2,y+3,x+size-2,y+size-3);
+        fill_rect_color(dc,x+4,y+5,x+size-4,y+size-5,RGB(65,72,80));
+        {HPEN gold=CreatePen(PS_SOLID,2,RGB(235,178,80)); HPEN prev=(HPEN)SelectObject(dc,gold);
+        MoveToEx(dc,x+6,y+8,NULL); LineTo(dc,x+11,y+13); LineTo(dc,x+6,y+18);
+        MoveToEx(dc,x+13,y+18,NULL); LineTo(dc,x+20,y+18);
+        SelectObject(dc,prev); DeleteObject(gold);}
+    } else if (kind == HW_CPU) {
         Rectangle(dc, x+m, y+m, x+size-m, y+size-m);
         for (i=0;i<4;i++) { int p=y+m+3+i*(size-2*m-6)/3; MoveToEx(dc,x,p,NULL); LineTo(dc,x+m,p); MoveToEx(dc,x+size-m,p,NULL); LineTo(dc,x+size,p); }
         for (i=0;i<4;i++) { int p=x+m+3+i*(size-2*m-6)/3; MoveToEx(dc,p,y,NULL); LineTo(dc,p,y+m); MoveToEx(dc,p,y+size-m,NULL); LineTo(dc,p,y+size); }
@@ -490,14 +502,16 @@ static void editor_show_page(editor_state_t *s, int page)
     HWND net[] = { s->network_title, s->nic0_label, s->switch_host_label, s->switch_host, s->switch_port_label, s->switch_port,
                    s->mac_label, s->mac, s->network_note, s->add_nic, s->network_enabled, s->network_name_label, s->network_name, s->network_vni_label, s->network_vni };
     HWND video[]={s->video_label,s->video_type};
-    HWND em[]={s->engine_label,s->engine,s->snapshot,s->no_reboot,s->no_shutdown};
+    HWND em[]={s->engine_label,s->engine,s->snapshot,s->no_reboot,s->no_shutdown,s->xcp,s->esxi,s->tcg,s->host_label,s->host_mode,s->host_address,s->host_address_label};
+    HWND con[]={s->vnc_enable,s->vnc_port,s->vnc_port_label,s->vnc_bind,s->vnc_bind_label};
     size_t i;
-    for(i=0;i<sizeof(em)/sizeof(em[0]);i++)show_control(em[i],page==5);
-    for(i=0;i<sizeof(video)/sizeof(video[0]);i++)show_control(video[i],page==4);
-    for(i=0;i<sizeof(cpu)/sizeof(cpu[0]);i++) show_control(cpu[i], page==0);
-    for(i=0;i<sizeof(mem)/sizeof(mem[0]);i++) show_control(mem[i], page==1);
-    for(i=0;i<sizeof(sto)/sizeof(sto[0]);i++) show_control(sto[i], page==2);
-    for(i=0;i<sizeof(net)/sizeof(net[0]);i++) show_control(net[i], page==3);
+    for(i=0;i<sizeof(con)/sizeof(con[0]);i++)show_control(con[i],page==6);
+    for(i=0;i<sizeof(em)/sizeof(em[0]);i++)show_control(em[i],page==0);
+    for(i=0;i<sizeof(video)/sizeof(video[0]);i++)show_control(video[i],page==5);
+    for(i=0;i<sizeof(cpu)/sizeof(cpu[0]);i++) show_control(cpu[i], page==1);
+    for(i=0;i<sizeof(mem)/sizeof(mem[0]);i++) show_control(mem[i], page==2);
+    for(i=0;i<sizeof(sto)/sizeof(sto[0]);i++) show_control(sto[i], page==3);
+    for(i=0;i<sizeof(net)/sizeof(net[0]);i++) show_control(net[i], page==4);
 }
 
 static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -595,15 +609,26 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 
         s->video_label=add_label(wnd,"Video controller:",230,145,120);
         s->video_type=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,350,142,280,140,wnd,(HMENU)(INT_PTR)IDC_VIDEO_TYPE,g_instance,NULL);
-        {const char *choices[]={"None","PL111","VirtIO-GPU","Motorola MC6845"};int k,selected=0;for(k=0;k<4;k++){SendMessageA(s->video_type,CB_ADDSTRING,0,(LPARAM)choices[k]);if(s->cfg.video_controller[0]&&!_stricmp(s->cfg.video_controller,choices[k]))selected=k;}SendMessageA(s->video_type,CB_SETCURSEL,selected,0);}
+        {const char *choices[]={"None","PL111","VirtIO-GPU","Motorola MC6845","Framebuffer"};int k,selected=0;for(k=0;k<5;k++){SendMessageA(s->video_type,CB_ADDSTRING,0,(LPARAM)choices[k]);if(s->cfg.video_controller[0]&&!_stricmp(s->cfg.video_controller,choices[k]))selected=k;}SendMessageA(s->video_type,CB_SETCURSEL,selected,0);}
         s->engine_label=add_label(wnd,"Emulator:",230,145,110);
         s->engine=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,350,142,220,100,wnd,(HMENU)2110,g_instance,NULL);
-        SendMessageA(s->engine,CB_ADDSTRING,0,(LPARAM)"native");SendMessageA(s->engine,CB_ADDSTRING,0,(LPARAM)"qemu");SendMessageA(s->engine,CB_SETCURSEL,!strcmp(s->cfg.emulator,"qemu"),0);
+        SendMessageA(s->engine,CB_ADDSTRING,0,(LPARAM)"Smelter");SendMessageA(s->engine,CB_ADDSTRING,0,(LPARAM)"QEMU");SendMessageA(s->engine,CB_ADDSTRING,0,(LPARAM)"None");SendMessageA(s->engine,CB_SETCURSEL,!strcmp(s->cfg.emulator,"none")?2:!strcmp(s->cfg.emulator,"qemu"),0);
         s->snapshot=CreateWindowExA(0,"BUTTON","Snapshot mode (temporary writes)",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,230,190,350,24,wnd,NULL,g_instance,NULL);
         s->no_reboot=CreateWindowExA(0,"BUTTON","Prevent automatic reboot",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,230,225,350,24,wnd,NULL,g_instance,NULL);
         s->no_shutdown=CreateWindowExA(0,"BUTTON","Prevent automatic shutdown",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,230,260,350,24,wnd,NULL,g_instance,NULL);
+        s->xcp=add_label(wnd,"XCP-ng (future)",230,300,180); EnableWindow(s->xcp,FALSE);
+        s->esxi=add_label(wnd,"VMware ESXi (future)",420,300,200); EnableWindow(s->esxi,FALSE);
+        s->tcg=CreateWindowExA(0,"BUTTON","Enable dynamic translation (TCG)",WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX,230,335,350,24,wnd,NULL,g_instance,NULL); EnableWindow(s->tcg,FALSE);
         SendMessageA(s->snapshot,BM_SETCHECK,s->cfg.snapshot?BST_CHECKED:BST_UNCHECKED,0);SendMessageA(s->no_reboot,BM_SETCHECK,s->cfg.no_reboot?BST_CHECKED:BST_UNCHECKED,0);SendMessageA(s->no_shutdown,BM_SETCHECK,s->cfg.no_shutdown?BST_CHECKED:BST_UNCHECKED,0);
         add_button(wnd,"Cancel",IDC_CANCEL,535,455,80); add_button(wnd,"Save",IDC_SAVE,625,455,80);
+        s->host_label=add_label(wnd,"Host mode:",230,365,100);
+        s->host_mode=CreateWindowExA(0,"COMBOBOX","",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST,335,362,140,100,wnd,NULL,g_instance,NULL);
+        SendMessageA(s->host_mode,CB_ADDSTRING,0,(LPARAM)"Local"); SendMessageA(s->host_mode,CB_ADDSTRING,0,(LPARAM)"Remote"); SendMessageA(s->host_mode,CB_SETCURSEL,!strcmp(s->cfg.host_mode,"remote"),0);
+        s->host_address_label=add_label(wnd,"Host / IP:",230,397,100); s->host_address=add_edit(wnd,s->cfg.host_address,2150,335,394,340);
+        s->vnc_enable=CreateWindowExA(0,"BUTTON","Enable VNC",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,230,135,220,24,wnd,NULL,g_instance,NULL);
+        SendMessageA(s->vnc_enable,BM_SETCHECK,s->cfg.vnc_enabled?BST_CHECKED:BST_UNCHECKED,0);
+        s->vnc_bind_label=add_label(wnd,"Bind address:",230,175,100); s->vnc_bind=add_edit(wnd,s->cfg.vnc_bind,2151,335,172,300);
+        snprintf(port,sizeof(port),"%u",s->cfg.vnc_port); s->vnc_port_label=add_label(wnd,"TCP port:",230,210,100); s->vnc_port=add_edit(wnd,port,2152,335,207,100);
         editor_show_page(s,0); return 0;
     }
     case WM_COMMAND:
@@ -630,11 +655,22 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             GetWindowTextA(s->arch,s->cfg.architecture,sizeof(s->cfg.architecture)); GetWindowTextA(s->icon,s->cfg.icon,sizeof(s->cfg.icon)); GetWindowTextA(s->bios,s->cfg.bios,sizeof(s->cfg.bios));
             GetWindowTextA(s->i0m,s->cfg.ide0_master,sizeof(s->cfg.ide0_master)); GetWindowTextA(s->i0s,s->cfg.ide0_slave,sizeof(s->cfg.ide0_slave)); GetWindowTextA(s->i1m,s->cfg.ide1_master,sizeof(s->cfg.ide1_master)); GetWindowTextA(s->i1s,s->cfg.ide1_slave,sizeof(s->cfg.ide1_slave));
             GetWindowTextA(s->switch_host,s->cfg.switch_host,sizeof(s->cfg.switch_host)); GetWindowTextA(s->switch_port,port,sizeof(port)); GetWindowTextA(s->mac,s->cfg.mac,sizeof(s->cfg.mac));
-            GetWindowTextA(s->engine,s->cfg.emulator,sizeof(s->cfg.emulator));
+            snprintf(s->cfg.emulator,sizeof(s->cfg.emulator),"%s",SendMessageA(s->engine,CB_GETCURSEL,0,0)==2?"none":SendMessageA(s->engine,CB_GETCURSEL,0,0)==1?"qemu":"native");
             s->cfg.snapshot=SendMessageA(s->snapshot,BM_GETCHECK,0,0)==BST_CHECKED;
             s->cfg.no_reboot=SendMessageA(s->no_reboot,BM_GETCHECK,0,0)==BST_CHECKED;
             s->cfg.no_shutdown=SendMessageA(s->no_shutdown,BM_GETCHECK,0,0)==BST_CHECKED;
             if(!s->cfg.name[0]){message(wnd,"Machine name is required.",MB_OK|MB_ICONWARNING);return 0;}
+            if(!strcmp(s->cfg.emulator,"none")){
+                char vp[32]; unsigned long v;
+                GetWindowTextA(s->vnc_port,vp,sizeof(vp)); v=strtoul(vp,&end,10);
+                if(!vp[0]||*end||v<1||v>65535){message(wnd,"VNC port must be 1-65535.",MB_OK|MB_ICONERROR);return 0;}
+                s->cfg.vnc_port=(unsigned)v;
+                s->cfg.vnc_enabled=SendMessageA(s->vnc_enable,BM_GETCHECK,0,0)==BST_CHECKED;
+                snprintf(s->cfg.host_mode,sizeof(s->cfg.host_mode),"%s",SendMessageA(s->host_mode,CB_GETCURSEL,0,0)==1?"remote":"local");
+                GetWindowTextA(s->host_address,s->cfg.host_address,sizeof(s->cfg.host_address));
+                if(!strcmp(s->cfg.host_mode,"remote")&&!s->cfg.host_address[0]){message(wnd,"Remote host address is required.",MB_OK|MB_ICONERROR);return 0;}
+                s->accepted=1; DestroyWindow(wnd); return 0;
+            }
             mb=strtoul(mem,&end,10); if(end==mem||*end||mb<1||mb>65536ul){message(wnd,"Memory must be between 1 and 65536 MB.",MB_OK|MB_ICONWARNING);return 0;} s->cfg.memory_mb=(unsigned)mb;
             cpus=strtoul(cpu,&end,10); if(end==cpu||*end||cpus<1||cpus>256ul){message(wnd,"CPU count must be between 1 and 256.",MB_OK|MB_ICONWARNING);return 0;} if(_stricmp(s->cfg.architecture,"t32")==0 && cpus!=1){message(wnd,"T32 currently supports exactly one CPU.",MB_OK|MB_ICONWARNING);return 0;} s->cfg.cpu_count=(unsigned)cpus;
             net_port=strtoul(port,&end,10); if(end==port||*end||net_port<1||net_port>65535ul){message(wnd,"Switch port must be between 1 and 65535.",MB_OK|MB_ICONWARNING);return 0;} s->cfg.switch_port=(unsigned)net_port;
@@ -679,7 +715,16 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             s->cfg.ide_enabled=(SendMessageA(s->ide_enabled,BM_GETCHECK,0,0)==BST_CHECKED);
             s->cfg.fdc_enabled=(SendMessageA(s->fdc_enabled,BM_GETCHECK,0,0)==BST_CHECKED);
-            {int k=(int)SendMessageA(s->video_type,CB_GETCURSEL,0,0);if(k<=0)s->cfg.video_controller[0]=0;else GetWindowTextA(s->video_type,s->cfg.video_controller,sizeof(s->cfg.video_controller));}
+            {char vp[32], *end; unsigned long v;
+             GetWindowTextA(s->vnc_port,vp,sizeof(vp)); v=strtoul(vp,&end,10);
+             if(!vp[0]||*end||v<1||v>65535){message(wnd,"VNC port must be 1-65535.",MB_OK|MB_ICONERROR);return 0;}
+             s->cfg.vnc_port=(unsigned)v; s->cfg.vnc_enabled=SendMessageA(s->vnc_enable,BM_GETCHECK,0,0)==BST_CHECKED;
+             GetWindowTextA(s->vnc_bind,s->cfg.vnc_bind,sizeof(s->cfg.vnc_bind));
+             if(s->cfg.vnc_enabled&&strcmp(s->cfg.vnc_bind,"127.0.0.1")&&strcmp(s->cfg.vnc_bind,"::1")&&MessageBoxA(wnd,"Non-loopback VNC may expose an unauthenticated console. Continue?",APP_NAME,MB_YESNO|MB_ICONWARNING)!=IDYES)return 0;
+             snprintf(s->cfg.host_mode,sizeof(s->cfg.host_mode),"%s",SendMessageA(s->host_mode,CB_GETCURSEL,0,0)==1?"remote":"local");
+             GetWindowTextA(s->host_address,s->cfg.host_address,sizeof(s->cfg.host_address));
+             if(!strcmp(s->cfg.host_mode,"remote")&&!s->cfg.host_address[0]){message(wnd,"Remote host address is required.",MB_OK|MB_ICONERROR);return 0;}}
+             {int k=(int)SendMessageA(s->video_type,CB_GETCURSEL,0,0);if(k<=0)s->cfg.video_controller[0]=0;else if(k==4)snprintf(s->cfg.video_controller,sizeof(s->cfg.video_controller),"framebuffer");else GetWindowTextA(s->video_type,s->cfg.video_controller,sizeof(s->cfg.video_controller));}
             vm_machine_config_sync_devices(&s->cfg);
             if(s->cfg.nic_count==0)s->cfg.nic_count=1;
             snprintf(s->cfg.nics[0].model,sizeof(s->cfg.nics[0].model),"t3n1");
@@ -697,7 +742,7 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         } break;
     case WM_DRAWITEM:{ DRAWITEMSTRUCT *di=(DRAWITEMSTRUCT *)lp;
         if(di->CtlID==IDC_MACHINE_ICON && di->itemID!=(UINT)-1 && di->itemID<ICON_NAME_COUNT){ RECT rc=di->rcItem; COLORREF bg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW); COLORREF fg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHTTEXT):GetSysColor(COLOR_WINDOWTEXT); HBRUSH br=CreateSolidBrush(bg); FillRect(di->hDC,&rc,br);DeleteObject(br); draw_machine_icon(di->hDC,rc.left+3,rc.top+2,20,g_icon_names[di->itemID]); SetBkMode(di->hDC,TRANSPARENT);SetTextColor(di->hDC,fg);{RECT tr={rc.left+29,rc.top,rc.right-2,rc.bottom};DrawTextA(di->hDC,g_icon_names[di->itemID],-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);} return TRUE; }
-        if(di->CtlID==IDC_HW_LIST && di->itemID!=(UINT)-1 && di->itemID<HW_COUNT){ RECT rc=di->rcItem; COLORREF bg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW); COLORREF fg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHTTEXT):GetSysColor(COLOR_WINDOWTEXT); HBRUSH br=CreateSolidBrush(bg);FillRect(di->hDC,&rc,br);DeleteObject(br);draw_hw_icon(di->hDC,rc.left+8,rc.top+7,26,(hw_icon_kind_t)di->itemID);SetBkMode(di->hDC,TRANSPARENT);SetTextColor(di->hDC,fg);{RECT tr={rc.left+45,rc.top,rc.right-4,rc.bottom};DrawTextA(di->hDC,g_hw_names[di->itemID],-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);}if(di->itemState&ODS_FOCUS)DrawFocusRect(di->hDC,&rc);return TRUE; }
+        if(di->CtlID==IDC_HW_LIST && di->itemID!=(UINT)-1 && di->itemID<HW_COUNT){ RECT rc=di->rcItem; COLORREF bg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW); COLORREF fg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHTTEXT):GetSysColor(COLOR_WINDOWTEXT); HBRUSH br=CreateSolidBrush(bg);FillRect(di->hDC,&rc,br);DeleteObject(br);draw_hw_icon(di->hDC,rc.left+8,rc.top+7,26,(hw_icon_kind_t)(di->itemID==0?HW_EMULATOR:di->itemID==6?HW_CONSOLE:di->itemID==5?HW_VIDEO:di->itemID-1));SetBkMode(di->hDC,TRANSPARENT);SetTextColor(di->hDC,fg);{RECT tr={rc.left+45,rc.top,rc.right-4,rc.bottom};DrawTextA(di->hDC,g_hw_names[di->itemID],-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);}if(di->itemState&ODS_FOCUS)DrawFocusRect(di->hDC,&rc);return TRUE; }
         break; }
     case WM_MEASUREITEM:{ MEASUREITEMSTRUCT *mi=(MEASUREITEMSTRUCT *)lp; if(mi->CtlID==IDC_MACHINE_ICON){mi->itemHeight=24;return TRUE;} if(mi->CtlID==IDC_HW_LIST){mi->itemHeight=42;return TRUE;} break; }
     case WM_CTLCOLORSTATIC: {
@@ -815,6 +860,8 @@ static void start_machine(void)
     char error_text[512];
 
     if (i < 0) return;
+    if(strcmp(g_items[i].cfg.emulator,"native")&&strcmp(g_items[i].cfg.emulator,"qemu")){message(g_main,"This engine cannot start a VM. Use View for console-only definitions.",MB_OK|MB_ICONINFORMATION);return;}
+    if(!strcmp(g_items[i].cfg.host_mode,"remote")){message(g_main,"Remote start is not implemented.",MB_OK|MB_ICONINFORMATION);return;}
     memset(&si, 0, sizeof(si));
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
@@ -869,35 +916,139 @@ static void start_machine(void)
     CloseHandle(pi.hProcess);
 }
 
+static void view_machine(void)
+{
+    int i=selected_index(); const vm_machine_config_t *c; const char *host;
+    char exe[1024], cmd[1600], ini[1024], profile[768]; DWORD n;
+    STARTUPINFOA si={0}; PROCESS_INFORMATION pi={0};
+    if(i<0)return;
+    c=&g_items[i].cfg;
+    if(!c->vnc_enabled||c->vnc_port<1||c->vnc_port>65535){message(g_main,"Enable VNC and configure a valid port in Settings.",MB_OK|MB_ICONINFORMATION);return;}
+    host=!strcmp(c->host_mode,"remote")?c->host_address:"127.0.0.1";
+    if(!*host||strspn(host,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")!=strlen(host)){message(g_main,"Enter a valid hostname or IPv4 address.",MB_OK|MB_ICONERROR);return;}
+    n=GetEnvironmentVariableA("USERPROFILE",profile,sizeof(profile));
+    exe[0]=0;
+    if(n&&n<sizeof(profile)){
+        snprintf(ini,sizeof(ini),"%s\\.vmmanager\\settings.ini",profile);
+        GetPrivateProfileStringA("console","executable","",exe,sizeof(exe),ini);
+    }
+    if(!exe[0]){
+        snprintf(exe,sizeof(exe),"C:\\Program Files\\TightVNC\\tvnviewer.exe");
+        if(GetFileAttributesA(exe)==INVALID_FILE_ATTRIBUTES)snprintf(exe,sizeof(exe),"C:\\Program Files (x86)\\TightVNC\\tvnviewer.exe");
+    }
+    if(GetFileAttributesA(exe)==INVALID_FILE_ATTRIBUTES){message(g_main,"TightVNC Viewer not found. Set [console] executable in .vmmanager/settings.ini.",MB_OK|MB_ICONERROR);return;}
+    snprintf(cmd,sizeof(cmd),"\"%s\" %s::%u",exe,host,c->vnc_port);
+    si.cb=sizeof(si);
+    if(!CreateProcessA(exe,cmd,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi)){message(g_main,"Could not launch the VNC viewer.",MB_OK|MB_ICONERROR);return;}
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+}
+static UINT drag_list_message;
+static int drag_source=-1, drag_slot=-1;
+static int drag_target(POINT pt)
+{
+    RECT r, item; int i, top, count;
+    ScreenToClient(g_list,&pt); GetClientRect(g_list,&r);
+    if(!PtInRect(&r,pt))return -1;
+    count=(int)SendMessageA(g_list,LB_GETCOUNT,0,0);
+    top=(int)SendMessageA(g_list,LB_GETTOPINDEX,0,0);
+    for(i=top;i<count;i++){
+        if(SendMessageA(g_list,LB_GETITEMRECT,i,(LPARAM)&item)==LB_ERR)break;
+        if(pt.y<(item.top+item.bottom)/2)return i;
+        if(pt.y<item.bottom)return i+1;
+    }
+    return count;
+}
+static void drag_mark(HWND parent,int slot)
+{
+    DrawInsert(parent,g_list,slot>=0&&slot<(int)g_item_count?slot:-1);
+    drag_slot=slot;
+    InvalidateRect(g_list,NULL,FALSE);
+}
+static LRESULT handle_drag(HWND parent,DRAGLISTINFO *info)
+{
+    int slot,to,from;
+    switch(info->uNotification){
+    case DL_BEGINDRAG:
+        from=LBItemFromPt(g_list,info->ptCursor,FALSE);
+        if(from<0||from>=(int)g_item_count)return FALSE;
+        drag_source=from; drag_slot=-1; return TRUE;
+    case DL_DRAGGING:
+        if(drag_source<0)return DL_STOPCURSOR;
+        LBItemFromPt(g_list,info->ptCursor,TRUE);
+        slot=drag_target(info->ptCursor);
+        if(slot!=drag_slot)drag_mark(parent,slot);
+        return slot<0?DL_STOPCURSOR:DL_MOVECURSOR;
+    case DL_DROPPED:
+        from=drag_source; slot=drag_target(info->ptCursor);
+        drag_mark(parent,-1); drag_source=-1;
+        if(from>=0&&slot>=0){to=slot>from?slot-1:slot;move_item(from,to);}
+        return 0;
+    case DL_CANCELDRAG:
+        drag_mark(parent,-1); drag_source=-1; return 0;
+    }
+    return 0;
+}
 static LRESULT CALLBACK main_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    (void)lp;
+    if(drag_list_message&&msg==drag_list_message)return handle_drag(wnd,(DRAGLISTINFO*)lp);
     switch (msg) {
     case WM_CREATE:
         add_button(wnd, "New", IDC_NEW, 10, 10, 82);
         add_button(wnd, "Settings", IDC_SETTINGS, 100, 10, 82);
-        add_button(wnd, "Delete", IDC_DELETE, 190, 10, 82);
+        add_button(wnd, "View", 1008, 190, 10, 82);
         add_button(wnd, "Start", IDC_START, 280, 10, 82);
-        add_button(wnd, "Up", 1006, 370, 10, 52);
-        add_button(wnd, "Down", 1007, 428, 10, 52);
+        { HMENU bar=CreateMenu(), file=CreatePopupMenu(), machine=CreatePopupMenu(); AppendMenuA(file,MF_STRING,IDC_NEW,"New\tInsert"); AppendMenuA(file,MF_STRING,IDC_DELETE,"Delete definition\tDelete"); AppendMenuA(machine,MF_STRING,IDC_SETTINGS,"Settings\tAlt+Enter"); AppendMenuA(machine,MF_STRING,IDC_START,"Start"); AppendMenuA(machine,MF_STRING,1008,"View console"); AppendMenuA(machine,MF_SEPARATOR,0,NULL); AppendMenuA(machine,MF_STRING,1006,"Move up\tCtrl+Up"); AppendMenuA(machine,MF_STRING,1007,"Move down\tCtrl+Down"); AppendMenuA(bar,MF_POPUP,(UINT_PTR)file,"File"); AppendMenuA(bar,MF_POPUP,(UINT_PTR)machine,"Machine"); SetMenu(wnd,bar); }
         g_list = CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", "",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL,
                                  10, 48, 470, 300, wnd, (HMENU)(INT_PTR)IDC_MACHINE_LIST, g_instance, NULL);
+        drag_list_message=RegisterWindowMessageA(DRAGLISTMSGSTRING);
+        if(!MakeDragList(g_list))message(wnd,"Drag ordering unavailable; use the Machine menu.",MB_OK|MB_ICONWARNING);
         refresh_list();
         return 0;
     case WM_SIZE:
         if (g_list) MoveWindow(g_list, 10, 48, LOWORD(lp) - 20, HIWORD(lp) - 58, TRUE);
         return 0;
+    case WM_CONTEXTMENU:
+        if((HWND)wp==g_list){
+            POINT pt; RECT r; int i; HMENU menu; UINT cmd;
+            pt.x=(short)LOWORD(lp); pt.y=(short)HIWORD(lp);
+            if(pt.x==-1&&pt.y==-1){
+                i=selected_index(); if(i<0)return 0;
+                SendMessageA(g_list,LB_GETITEMRECT,i,(LPARAM)&r);
+                pt.x=r.left+20; pt.y=r.bottom; ClientToScreen(g_list,&pt);
+            }else{
+                POINT local=pt; DWORD hit;
+                ScreenToClient(g_list,&local);
+                hit=(DWORD)SendMessageA(g_list,LB_ITEMFROMPOINT,0,MAKELPARAM(local.x,local.y));
+                if(HIWORD(hit))return 0;
+                i=LOWORD(hit); if(i>=SendMessageA(g_list,LB_GETCOUNT,0,0))return 0;
+                SendMessageA(g_list,LB_SETCURSEL,i,0);
+            }
+            menu=CreatePopupMenu();
+            AppendMenuA(menu,MF_STRING,1008,"View console");
+            AppendMenuA(menu,MF_STRING,IDC_SETTINGS,"Settings");
+            AppendMenuA(menu,MF_STRING,IDC_START,"Start");
+            AppendMenuA(menu,MF_SEPARATOR,0,NULL);
+            AppendMenuA(menu,MF_STRING,1006,"Move up");
+            AppendMenuA(menu,MF_STRING,1007,"Move down");
+            AppendMenuA(menu,MF_SEPARATOR,0,NULL);
+            AppendMenuA(menu,MF_STRING,IDC_DELETE,"Delete definition");
+            cmd=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,wnd,NULL);
+            DestroyMenu(menu); if(cmd)SendMessageA(wnd,WM_COMMAND,cmd,0);
+            return 0;
+        }
+        break;
     case WM_COMMAND:
         switch (LOWORD(wp)) {
         case IDC_NEW: new_machine(); return 0;
         case IDC_SETTINGS: settings_machine(); return 0;
         case IDC_DELETE: delete_machine(); return 0;
         case IDC_START: start_machine(); return 0;
+        case 1008: view_machine(); return 0;
         case 1006: move_item(selected_index(),selected_index()-1);return 0;
         case 1007: move_item(selected_index(),selected_index()+1);return 0;
         case IDC_MACHINE_LIST:
-            if (HIWORD(wp) == LBN_DBLCLK) settings_machine();
+            if (HIWORD(wp) == LBN_DBLCLK) SendMessageA(wnd,WM_COMMAND,1008,0);
             return 0;
         }
         break;
@@ -956,6 +1107,16 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     ShowWindow(g_main, show);
     UpdateWindow(g_main);
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+        if(drag_source<0&&(msg.message==WM_KEYDOWN||msg.message==WM_SYSKEYDOWN)){
+            UINT cmd=0;
+            if(msg.wParam==VK_INSERT)cmd=IDC_NEW;
+            else if(msg.wParam==VK_DELETE)cmd=IDC_DELETE;
+            else if(msg.wParam==VK_RETURN&&(GetKeyState(VK_MENU)&0x8000))cmd=IDC_SETTINGS;
+            else if(msg.wParam==VK_UP&&(GetKeyState(VK_CONTROL)&0x8000))cmd=1006;
+            else if(msg.wParam==VK_DOWN&&(GetKeyState(VK_CONTROL)&0x8000))cmd=1007;
+            else if(msg.wParam==VK_F5){refresh_list();continue;}
+            if(cmd){if(!(msg.lParam&(1L<<30))||cmd==1006||cmd==1007)SendMessageA(g_main,WM_COMMAND,cmd,0);continue;}
+        }
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }

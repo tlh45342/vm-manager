@@ -51,6 +51,7 @@ void vm_machine_config_defaults(vm_machine_config_t *cfg)
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
     cfg->cpu_count = 1u;
+    copy_value(cfg->host_mode,sizeof(cfg->host_mode),"local"); copy_value(cfg->vnc_bind,sizeof(cfg->vnc_bind),"127.0.0.1"); cfg->vnc_port=5901;
     copy_value(cfg->emulator,sizeof(cfg->emulator),"native");
     cfg->ide_enabled = 1;
     cfg->fdc_enabled = 1;
@@ -70,6 +71,8 @@ int vm_machine_config_load(const char *path, vm_machine_config_t *cfg,char *erro
         eq=strchr(p,'=');if(!eq)continue;*eq='\0';key=trim(p);value=trim(eq+1);
         if(!strcmp(section,"machine")){ if(!strcmp(key,"name"))copy_value(cfg->name,sizeof(cfg->name),value); else if(!strcmp(key,"architecture"))copy_value(cfg->architecture,sizeof(cfg->architecture),value); else if(!strcmp(key,"memory"))cfg->memory_mb=parse_u(value,cfg->memory_mb,65536u); else if(!strcmp(key,"cpus"))cfg->cpu_count=parse_u(value,cfg->cpu_count,256u); }
         else if(!strcmp(section,"emulator")){if(!strcmp(key,"engine"))copy_value(cfg->emulator,sizeof(cfg->emulator),value);else if(!strcmp(key,"snapshot"))cfg->snapshot=!strcmp(value,"1");else if(!strcmp(key,"no_reboot"))cfg->no_reboot=!strcmp(value,"1");else if(!strcmp(key,"no_shutdown"))cfg->no_shutdown=!strcmp(value,"1");}
+        else if(!strcmp(section,"host")){if(!strcmp(key,"mode"))copy_value(cfg->host_mode,sizeof(cfg->host_mode),value);else if(!strcmp(key,"address"))copy_value(cfg->host_address,sizeof(cfg->host_address),value);}
+        else if(!strcmp(section,"vnc")){if(!strcmp(key,"enabled"))cfg->vnc_enabled=(!strcmp(value,"true")||!strcmp(value,"yes")||!strcmp(value,"1"));else if(!strcmp(key,"bind"))copy_value(cfg->vnc_bind,sizeof(cfg->vnc_bind),value);else if(!strcmp(key,"port"))cfg->vnc_port=parse_u(value,0,65535);}
         else if(!strcmp(section,"controllers")){if(!strcmp(key,"ide")){saw_ide=1;cfg->ide_enabled=(!strcmp(value,"yes")||!strcmp(value,"1"));}else if(!strcmp(key,"fdc")){saw_fdc=1;cfg->fdc_enabled=(!strcmp(value,"yes")||!strcmp(value,"1"));}}
         else if(!strcmp(section,"video")){if(!strcmp(key,"controller"))copy_value(cfg->video_controller,sizeof(cfg->video_controller),value);}
         else if(!strcmp(section,"cpu")){ if(!strcmp(key,"count"))cfg->cpu_count=parse_u(value,cfg->cpu_count,256u); }
@@ -120,6 +123,7 @@ int vm_machine_config_save(const char *path,const vm_machine_config_t *cfg,char 
     /* Keep legacy sections during the migration so existing runners launch unchanged. */
     fprintf(fp,"[machine]\nname=%s\narchitecture=%s\nmemory=%u\ncpus=%u\n\n[display]\nicon=%s\n\n[firmware]\nbios=%s\n\n",cfg->name,cfg->architecture[0]?cfg->architecture:"t32",cfg->memory_mb,cfg->cpu_count?cfg->cpu_count:1u,cfg->icon[0]?cfg->icon:"t32",cfg->bios[0]?cfg->bios:"default");
     fprintf(fp,"[emulator]\nengine=%s\nsnapshot=%d\nno_reboot=%d\nno_shutdown=%d\n\n",cfg->emulator[0]?cfg->emulator:"native",cfg->snapshot,cfg->no_reboot,cfg->no_shutdown);
+    fprintf(fp,"[host]\nmode=%s\naddress=%s\n\n[vnc]\nenabled=%s\nbind=%s\nport=%u\n\n",cfg->host_mode,cfg->host_address,cfg->vnc_enabled?"true":"false",cfg->vnc_bind,cfg->vnc_port);
     if(cfg->ide_enabled)fprintf(fp,"[ide0]\nmaster=%s\nslave=%s\n\n[ide1]\nmaster=%s\nslave=%s\n\n",cfg->ide0_master,cfg->ide0_slave,cfg->ide1_master,cfg->ide1_slave);
     if(cfg->ide_enabled||cfg->fdc_enabled)fprintf(fp,"[controllers]\n%s%s\n",cfg->ide_enabled?"ide=yes\n":"",cfg->fdc_enabled?"fdc=yes\n":"");
     if(cfg->video_controller[0])fprintf(fp,"[video]\ncontroller=%s\n\n",cfg->video_controller);
