@@ -37,6 +37,7 @@ typedef struct vm_machine_config {
     int snapshot, no_reboot, no_shutdown;
     char host_mode[16], host_address[256], vnc_bind[256];
     unsigned vnc_port; int vnc_enabled;
+    char management_bind[256]; unsigned management_port; int management_enabled;
     unsigned memory_mb;
     char icon[VM_MACHINE_ICON_MAX];
     char bios[VM_MACHINE_PATH_MAX];

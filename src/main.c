@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 #include <commdlg.h>
 #include <commctrl.h>
@@ -11,7 +12,7 @@
 #include "machine_config.h"
 
 #define APP_NAME "VM Manager"
-#define APP_VERSION "0.0.21"
+#include "build_version.h"
 
 #define IDC_MACHINE_LIST 1001
 #define IDC_NEW 1002
@@ -56,6 +57,7 @@
 typedef struct machine_item {
     char path[VM_MACHINE_PATH_MAX];
     vm_machine_config_t cfg;
+    int status;
 } machine_item_t;
 
 static HINSTANCE g_instance;
@@ -67,6 +69,83 @@ static char g_machine_dir[VM_MACHINE_PATH_MAX];
 static HBRUSH g_main_brush;
 static HBRUSH g_content_brush;
 
+/* Worker owns a snapshot; only the UI thread touches g_items. */
+#define WM_STATUS_READY (WM_APP+41)
+typedef struct status_probe {
+    char path[VM_MACHINE_PATH_MAX], name[VM_MACHINE_NAME_MAX];
+    unsigned port;
+    int running;
+} status_probe_t;
+typedef struct status_batch {
+    HWND wnd;
+    unsigned generation, count;
+    status_probe_t probes[MAX_MACHINES];
+} status_batch_t;
+static unsigned status_generation;
+static int status_busy;
+static int management_request(const status_probe_t *p, int stop)
+{
+    SOCKET s; struct sockaddr_in a; fd_set f; struct timeval tv;
+    u_long nonblocking=1; int err=0, len=sizeof(err), n, used=0;
+    char buf[512], name[VM_MACHINE_NAME_MAX]; unsigned long pid;
+    DWORD timeout=350;
+    s=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+    if(s==INVALID_SOCKET)return 0;
+    memset(&a,0,sizeof(a)); a.sin_family=AF_INET;
+    a.sin_addr.s_addr=htonl(INADDR_LOOPBACK); a.sin_port=htons((u_short)p->port);
+    if(ioctlsocket(s,FIONBIO,&nonblocking))goto fail;
+    if(connect(s,(struct sockaddr*)&a,sizeof(a))==SOCKET_ERROR){
+        if(WSAGetLastError()!=WSAEWOULDBLOCK)goto fail;
+        FD_ZERO(&f); FD_SET(s,&f); tv.tv_sec=0; tv.tv_usec=350000;
+        if(select(0,NULL,&f,NULL,&tv)<=0 || getsockopt(s,SOL_SOCKET,SO_ERROR,(char*)&err,&len)||err)goto fail;
+    }
+    nonblocking=0; if(ioctlsocket(s,FIONBIO,&nonblocking))goto fail;
+    setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,(char*)&timeout,sizeof(timeout));
+    setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,(char*)&timeout,sizeof(timeout));
+    {char cmd[256]; int count=stop?snprintf(cmd,sizeof(cmd),"STOP %s\n",p->name):snprintf(cmd,sizeof(cmd),"STATUS\n");
+     if(count<=0||count>=(int)sizeof(cmd)||send(s,cmd,count,0)!=count)goto fail;}
+    { ULONGLONG deadline=GetTickCount64()+350;
+      while(used<(int)sizeof(buf)-1 && GetTickCount64()<deadline){
+        n=recv(s,buf+used,1,0); if(n!=1)goto fail;
+        if(buf[used++]=='\n')break;
+      }}
+    if(!used||buf[used-1]!='\n')goto fail;
+    buf[used]=0; buf[strcspn(buf,"\r\n")]=0;
+    closesocket(s);
+    if(stop)return !strcmp(buf,"OK STOPPING");
+    return sscanf(buf,"OK RUNNING %lu %127[^\n]",&pid,name)==2 && pid>0 && pid<=0x7fffffffUL && !strcmp(name,p->name)?(int)pid:0;
+fail:
+    closesocket(s); return 0;
+}
+static DWORD WINAPI status_worker(LPVOID arg)
+{
+    status_batch_t *b=arg; WSADATA ws; unsigned i;
+    if(!WSAStartup(MAKEWORD(2,2),&ws)){
+        for(i=0;i<b->count;i++)b->probes[i].running=management_request(&b->probes[i],0);
+        WSACleanup();
+    }
+    if(!PostMessageA(b->wnd,WM_STATUS_READY,0,(LPARAM)b))free(b);
+    return 0;
+}
+static void poll_status(HWND wnd)
+{
+    status_batch_t *b; HANDLE thread; unsigned i;
+    if(status_busy)return;
+    b=calloc(1,sizeof(*b)); if(!b)return;
+    b->wnd=wnd; b->generation=status_generation;
+    for(i=0;i<g_item_count;i++){
+        vm_machine_config_t *c=&g_items[i].cfg; status_probe_t *p;
+        if(strcmp(c->emulator,"native")&&strcmp(c->emulator,"smelter"))continue;
+        if(strcmp(c->host_mode,"local")||!c->management_enabled||strcmp(c->management_bind,"127.0.0.1")||!c->management_port||c->management_port>65535)continue;
+        p=&b->probes[b->count++];
+        memcpy(p->path,g_items[i].path,sizeof(p->path)); p->path[sizeof(p->path)-1]=0;
+        snprintf(p->name,sizeof(p->name),"%s",c->name); p->port=c->management_port;
+    }
+    if(!b->count){free(b);return;}
+    status_busy=1; thread=CreateThread(NULL,0,status_worker,b,0,NULL);
+    if(thread)CloseHandle(thread); else {status_busy=0;free(b);}
+}
+
 #define UI_SURFACE_COLOR RGB(218, 222, 226)
 #define UI_CONTENT_COLOR RGB(255, 255, 255)
 
@@ -75,6 +154,7 @@ typedef struct editor_state {
     HWND name, arch, icon, bios, bios_browse;
     HWND hw_list, page_box;
     HWND engine_label, engine, snapshot, no_reboot, no_shutdown, xcp, esxi, tcg, host_label, host_mode, host_address, host_address_label, vnc_enable, vnc_port, vnc_port_label, vnc_bind, vnc_bind_label;
+    HWND management_enable, management_bind, management_bind_label, management_port, management_port_label;
     HWND cpu_label, cpu_count, cpu_note;
     HWND mem_label, memory, mem_note;
     HWND storage_title, i0m_label, i0m, i0m_browse, i0s_label, i0s, i0s_browse;
@@ -347,6 +427,7 @@ static void refresh_list(void)
     HANDLE h;
     char pattern[VM_MACHINE_PATH_MAX];
     int keep = (int)SendMessageA(g_list, LB_GETCURSEL, 0, 0);
+    ++status_generation;
     g_item_count = 0;
     SendMessageA(g_list, LB_RESETCONTENT, 0, 0);
     if (!path_join(pattern, sizeof(pattern), g_machine_dir, "*.ini")) {
@@ -361,6 +442,7 @@ static void refresh_list(void)
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !has_ini_suffix(fd.cFileName)) continue;
             if (g_item_count >= MAX_MACHINES) break;
             item = &g_items[g_item_count];
+            item->status=0;
             if (!path_join(item->path, sizeof(item->path), g_machine_dir, fd.cFileName)) continue;
             if (!vm_machine_config_load(item->path, &item->cfg, err, sizeof(err))) continue;
             ++g_item_count;
@@ -431,8 +513,8 @@ static HWND add_button(HWND w, const char *text, int id, int x, int y, int width
                            x, y, width, 25, w, (HMENU)(INT_PTR)id, g_instance, NULL);
 }
 
-static const char *g_hw_names[] = { "Emulator", "CPU", "Memory", "Storage", "Network", "Graphics", "Console" };
-#define HW_COUNT 7
+static const char *g_hw_names[] = { "Emulator", "CPU", "Memory", "Storage", "Network", "Graphics", "Console", "Management" };
+#define HW_COUNT 8
 #define IDC_HW_LIST 2100
 #define IDC_CPU_COUNT 2101
 #define IDC_ADD_STORAGE 2102
@@ -503,8 +585,10 @@ static void editor_show_page(editor_state_t *s, int page)
                    s->mac_label, s->mac, s->network_note, s->add_nic, s->network_enabled, s->network_name_label, s->network_name, s->network_vni_label, s->network_vni };
     HWND video[]={s->video_label,s->video_type};
     HWND em[]={s->engine_label,s->engine,s->snapshot,s->no_reboot,s->no_shutdown,s->xcp,s->esxi,s->tcg,s->host_label,s->host_mode,s->host_address,s->host_address_label};
+    HWND mg[]={s->management_enable,s->management_bind,s->management_bind_label,s->management_port,s->management_port_label};
     HWND con[]={s->vnc_enable,s->vnc_port,s->vnc_port_label,s->vnc_bind,s->vnc_bind_label};
     size_t i;
+    for(i=0;i<sizeof(mg)/sizeof(mg[0]);i++)show_control(mg[i],page==7);
     for(i=0;i<sizeof(con)/sizeof(con[0]);i++)show_control(con[i],page==6);
     for(i=0;i<sizeof(em)/sizeof(em[0]);i++)show_control(em[i],page==0);
     for(i=0;i<sizeof(video)/sizeof(video[0]);i++)show_control(video[i],page==5);
@@ -629,6 +713,10 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageA(s->vnc_enable,BM_SETCHECK,s->cfg.vnc_enabled?BST_CHECKED:BST_UNCHECKED,0);
         s->vnc_bind_label=add_label(wnd,"Bind address:",230,175,100); s->vnc_bind=add_edit(wnd,s->cfg.vnc_bind,2151,335,172,300);
         snprintf(port,sizeof(port),"%u",s->cfg.vnc_port); s->vnc_port_label=add_label(wnd,"TCP port:",230,210,100); s->vnc_port=add_edit(wnd,port,2152,335,207,100);
+        s->management_enable=CreateWindowExA(0,"BUTTON","Enable management API",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,230,135,250,24,wnd,NULL,g_instance,NULL);
+        SendMessageA(s->management_enable,BM_SETCHECK,s->cfg.management_enabled?BST_CHECKED:BST_UNCHECKED,0);
+        s->management_bind_label=add_label(wnd,"Bind address:",230,175,100); s->management_bind=add_edit(wnd,s->cfg.management_bind,2153,335,172,300);
+        snprintf(port,sizeof(port),"%u",s->cfg.management_port); s->management_port_label=add_label(wnd,"Command port:",230,210,100); s->management_port=add_edit(wnd,port,2154,335,207,100);
         editor_show_page(s,0); return 0;
     }
     case WM_COMMAND:
@@ -725,6 +813,14 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
              GetWindowTextA(s->host_address,s->cfg.host_address,sizeof(s->cfg.host_address));
              if(!strcmp(s->cfg.host_mode,"remote")&&!s->cfg.host_address[0]){message(wnd,"Remote host address is required.",MB_OK|MB_ICONERROR);return 0;}}
              {int k=(int)SendMessageA(s->video_type,CB_GETCURSEL,0,0);if(k<=0)s->cfg.video_controller[0]=0;else if(k==4)snprintf(s->cfg.video_controller,sizeof(s->cfg.video_controller),"framebuffer");else GetWindowTextA(s->video_type,s->cfg.video_controller,sizeof(s->cfg.video_controller));}
+            {char mp[32], *end; unsigned long v;
+             GetWindowTextA(s->management_port,mp,sizeof(mp)); v=strtoul(mp,&end,10);
+             if(!mp[0]||*end||v<1||v>65535){message(wnd,"Management port must be 1-65535.",MB_OK|MB_ICONERROR);return 0;}
+             s->cfg.management_port=(unsigned)v;
+             s->cfg.management_enabled=SendMessageA(s->management_enable,BM_GETCHECK,0,0)==BST_CHECKED;
+             GetWindowTextA(s->management_bind,s->cfg.management_bind,sizeof(s->cfg.management_bind));
+             if(s->cfg.management_enabled&&strcmp(s->cfg.management_bind,"127.0.0.1")){message(wnd,"Management currently supports 127.0.0.1 only.",MB_OK|MB_ICONERROR);return 0;}
+             if(s->cfg.management_enabled&&s->cfg.vnc_enabled&&s->cfg.management_port==s->cfg.vnc_port){message(wnd,"Management and VNC ports must differ.",MB_OK|MB_ICONERROR);return 0;}}
             vm_machine_config_sync_devices(&s->cfg);
             if(s->cfg.nic_count==0)s->cfg.nic_count=1;
             snprintf(s->cfg.nics[0].model,sizeof(s->cfg.nics[0].model),"t3n1");
@@ -742,7 +838,7 @@ static LRESULT CALLBACK editor_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         } break;
     case WM_DRAWITEM:{ DRAWITEMSTRUCT *di=(DRAWITEMSTRUCT *)lp;
         if(di->CtlID==IDC_MACHINE_ICON && di->itemID!=(UINT)-1 && di->itemID<ICON_NAME_COUNT){ RECT rc=di->rcItem; COLORREF bg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW); COLORREF fg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHTTEXT):GetSysColor(COLOR_WINDOWTEXT); HBRUSH br=CreateSolidBrush(bg); FillRect(di->hDC,&rc,br);DeleteObject(br); draw_machine_icon(di->hDC,rc.left+3,rc.top+2,20,g_icon_names[di->itemID]); SetBkMode(di->hDC,TRANSPARENT);SetTextColor(di->hDC,fg);{RECT tr={rc.left+29,rc.top,rc.right-2,rc.bottom};DrawTextA(di->hDC,g_icon_names[di->itemID],-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);} return TRUE; }
-        if(di->CtlID==IDC_HW_LIST && di->itemID!=(UINT)-1 && di->itemID<HW_COUNT){ RECT rc=di->rcItem; COLORREF bg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW); COLORREF fg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHTTEXT):GetSysColor(COLOR_WINDOWTEXT); HBRUSH br=CreateSolidBrush(bg);FillRect(di->hDC,&rc,br);DeleteObject(br);draw_hw_icon(di->hDC,rc.left+8,rc.top+7,26,(hw_icon_kind_t)(di->itemID==0?HW_EMULATOR:di->itemID==6?HW_CONSOLE:di->itemID==5?HW_VIDEO:di->itemID-1));SetBkMode(di->hDC,TRANSPARENT);SetTextColor(di->hDC,fg);{RECT tr={rc.left+45,rc.top,rc.right-4,rc.bottom};DrawTextA(di->hDC,g_hw_names[di->itemID],-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);}if(di->itemState&ODS_FOCUS)DrawFocusRect(di->hDC,&rc);return TRUE; }
+        if(di->CtlID==IDC_HW_LIST && di->itemID!=(UINT)-1 && di->itemID<HW_COUNT){ RECT rc=di->rcItem; COLORREF bg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHT):GetSysColor(COLOR_WINDOW); COLORREF fg=(di->itemState&ODS_SELECTED)?GetSysColor(COLOR_HIGHLIGHTTEXT):GetSysColor(COLOR_WINDOWTEXT); HBRUSH br=CreateSolidBrush(bg);FillRect(di->hDC,&rc,br);DeleteObject(br);draw_hw_icon(di->hDC,rc.left+8,rc.top+7,26,(hw_icon_kind_t)(di->itemID==0?HW_EMULATOR:di->itemID>=6?HW_CONSOLE:di->itemID==5?HW_VIDEO:di->itemID-1));SetBkMode(di->hDC,TRANSPARENT);SetTextColor(di->hDC,fg);{RECT tr={rc.left+45,rc.top,rc.right-4,rc.bottom};DrawTextA(di->hDC,g_hw_names[di->itemID],-1,&tr,DT_LEFT|DT_VCENTER|DT_SINGLELINE);}if(di->itemState&ODS_FOCUS)DrawFocusRect(di->hDC,&rc);return TRUE; }
         break; }
     case WM_MEASUREITEM:{ MEASUREITEMSTRUCT *mi=(MEASUREITEMSTRUCT *)lp; if(mi->CtlID==IDC_MACHINE_ICON){mi->itemHeight=24;return TRUE;} if(mi->CtlID==IDC_HW_LIST){mi->itemHeight=42;return TRUE;} break; }
     case WM_CTLCOLORSTATIC: {
@@ -892,7 +988,7 @@ static void start_machine(void)
     else if (_stricmp(g_items[i].cfg.architecture, "arm7") == 0)
         snprintf(command, sizeof(command), "arm7-runx --machine \"%s\" --run", g_items[i].path);
     else if (_stricmp(g_items[i].cfg.architecture, "t32") == 0)
-        snprintf(command, sizeof(command), "t32-runx --machine \"%s\" --run", g_items[i].path);
+        snprintf(command, sizeof(command), "%s --machine \"%s\" --run", g_items[i].cfg.vnc_enabled ? "t32-run.exe" : "t32-runx", g_items[i].path);
     else if (_stricmp(g_items[i].cfg.architecture, "x86") == 0)
         snprintf(command, sizeof(command), "x86-runx --machine \"%s\" --run", g_items[i].path);
     else if (_stricmp(g_items[i].cfg.architecture, "aarch64") == 0)
@@ -903,11 +999,12 @@ static void start_machine(void)
     }
 
     if (!CreateProcessA(NULL, command, NULL, NULL, FALSE,
-                        !strcmp(g_items[i].cfg.emulator,"qemu") ? CREATE_NO_WINDOW : 0,
+                        (!strcmp(g_items[i].cfg.emulator,"qemu") ||
+                         (!_stricmp(g_items[i].cfg.architecture,"t32") && g_items[i].cfg.vnc_enabled)) ? CREATE_NO_WINDOW : 0,
                         NULL, NULL, &si, &pi)) {
         snprintf(error_text, sizeof(error_text),
                  "Could not start the architecture runner.\n\nWindows error: %lu\n\n"
-                 "Make sure the selected *-runx executable is installed on PATH.",
+                 "Make sure the selected architecture runner is installed on PATH.",
                  (unsigned long)GetLastError());
         message(g_main, error_text, MB_OK | MB_ICONERROR);
         return;
@@ -988,15 +1085,91 @@ static LRESULT handle_drag(HWND parent,DRAGLISTINFO *info)
     }
     return 0;
 }
+static HWND toolbar_tip;
+#define WM_STOP_READY (WM_APP+42)
+static int stop_busy;
+typedef struct stop_job { HWND wnd; unsigned generation; status_probe_t probe; int result; } stop_job_t;
+static DWORD WINAPI stop_worker(LPVOID arg)
+{
+    stop_job_t *j=arg; WSADATA ws; int pid; HANDLE process=NULL;
+    if(!WSAStartup(MAKEWORD(2,2),&ws)){
+        pid=management_request(&j->probe,0);
+        if(pid>0){
+            process=OpenProcess(SYNCHRONIZE,FALSE,(DWORD)pid);
+            if(management_request(&j->probe,0)==pid && management_request(&j->probe,1)){
+                j->result=1;
+                if(process && WaitForSingleObject(process,5000)==WAIT_OBJECT_0 && !management_request(&j->probe,0))j->result=2;
+            }
+            if(process)CloseHandle(process);
+        }
+        WSACleanup();
+    }
+    if(!PostMessageA(j->wnd,WM_STOP_READY,0,(LPARAM)j))free(j);
+    return 0;
+}
+static void stop_machine(HWND wnd)
+{
+    int i=selected_index(); stop_job_t *j; HANDLE t; vm_machine_config_t *c;
+    if(i<0||stop_busy||g_items[i].status!=1)return;
+    c=&g_items[i].cfg;
+    if(strcmp(c->host_mode,"local")||strcmp(c->management_bind,"127.0.0.1")||!c->management_enabled||!c->management_port||c->management_port>65535||strpbrk(c->name,"\r\n"))return;
+    if(MessageBoxA(wnd,"Stop the selected emulator? This is not a graceful guest shutdown.",APP_NAME,MB_YESNO|MB_ICONWARNING)!=IDYES)return;
+    j=calloc(1,sizeof(*j));if(!j)return;
+    j->wnd=wnd;j->generation=++status_generation;j->probe.port=c->management_port;
+    memcpy(j->probe.path,g_items[i].path,sizeof(j->probe.path));snprintf(j->probe.name,sizeof(j->probe.name),"%s",c->name);
+    stop_busy=1;t=CreateThread(NULL,0,stop_worker,j,0,NULL);
+    if(t)CloseHandle(t);else{stop_busy=0;free(j);}
+}
+static void update_power(HWND wnd)
+{
+    int i=selected_index();
+    EnableWindow(GetDlgItem(wnd,IDC_START),i>=0&&!stop_busy&&g_items[i].status!=1);
+    EnableWindow(GetDlgItem(wnd,1009),i>=0&&!stop_busy&&g_items[i].status==1);
+}
+static void toolbar_button(HWND wnd,int id,int x,const char *tip)
+{
+    HWND b=CreateWindowExA(0,"BUTTON",tip,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,x,8,38,32,wnd,(HMENU)(INT_PTR)id,g_instance,NULL);
+    TOOLINFOA ti={0}; ti.cbSize=sizeof(ti);ti.uFlags=TTF_IDISHWND|TTF_SUBCLASS;ti.hwnd=wnd;ti.uId=(UINT_PTR)b;ti.lpszText=(char*)tip;
+    SendMessageA(toolbar_tip,TTM_ADDTOOLA,0,(LPARAM)&ti);
+}
+static int draw_toolbar(DRAWITEMSTRUCT *d)
+{
+    int id=d->CtlID,x=(d->rcItem.right+d->rcItem.left)/2,y=(d->rcItem.top+d->rcItem.bottom)/2;
+    HDC dc=d->hDC; RECT r=d->rcItem; HPEN pen; HGDIOBJ op,ob; HBRUSH bg; COLORREF c=RGB(82,82,82);
+    if(id!=IDC_NEW&&id!=IDC_SETTINGS&&id!=IDC_START&&id!=1008&&id!=1009&&id!=1010)return 0;
+    FillRect(dc,&r,g_main_brush);
+    bg=CreateSolidBrush((d->itemState&ODS_SELECTED)?RGB(232,232,232):RGB(248,248,248));
+    pen=CreatePen(PS_SOLID,1,RGB(210,210,210));op=SelectObject(dc,pen);ob=SelectObject(dc,bg);
+    RoundRect(dc,r.left,r.top,r.right,r.bottom,9,9);
+    SelectObject(dc,ob);SelectObject(dc,op);DeleteObject(bg);DeleteObject(pen);
+    if(id==IDC_START)c=RGB(22,163,74);
+    if(id==1009)c=RGB(205,45,45);
+    if(d->itemState&ODS_DISABLED)c=RGB(165,165,165);
+    pen=CreatePen(PS_SOLID,1,c);op=SelectObject(dc,pen);ob=SelectObject(dc,GetStockObject(NULL_BRUSH));
+#define SEG(a,b,e,f) do{MoveToEx(dc,x+(a),y+(b),NULL);LineTo(dc,x+(e),y+(f));}while(0)
+    switch(id){
+    case IDC_NEW: {POINT pts[]={{x-6,y+6},{x-6,y-3},{x-2,y-7},{x+5,y-7},{x+5,y-1}};Polyline(dc,pts,5);SEG(-6,6,-1,6);SEG(-2,-7,-2,-3);SEG(-2,-3,-6,-3);SEG(1,4,8,4);SEG(4,1,4,8);}break;
+    case IDC_SETTINGS: {POINT pts[25];int k;const int dx[]={0,2,3,5,7,7,6,7,7,5,3,2,0,-2,-3,-5,-7,-7,-6,-7,-7,-5,-3,-2,0};const int dy[]={-8,-8,-5,-5,-4,-2,0,2,4,5,5,8,8,8,5,5,4,2,0,-2,-4,-5,-5,-8,-8};for(k=0;k<25;k++){pts[k].x=x+dx[k];pts[k].y=y+dy[k];}Polyline(dc,pts,25);Ellipse(dc,x-3,y-3,x+4,y+4);}break;
+    case IDC_START: {POINT pts[]={{x-2,y-4},{x+4,y},{x-2,y+4}};HBRUSH b=CreateSolidBrush(c);Ellipse(dc,x-8,y-8,x+9,y+9);SelectObject(dc,b);Polygon(dc,pts,3);SelectObject(dc,GetStockObject(NULL_BRUSH));DeleteObject(b);}break;
+    case 1009: RoundRect(dc,x-6,y-6,x+7,y+7,4,4);break;
+    case 1008: RoundRect(dc,x-8,y-6,x+9,y+4,3,3);SEG(0,4,0,7);SEG(-4,7,5,7);break;
+    case 1010: Arc(dc,x-7,y-7,x+8,y+8,x+6,y-4,x-7,y-1);Arc(dc,x-7,y-7,x+8,y+8,x-6,y+4,x+7,y+1);SEG(7,-7,7,-2);SEG(7,-2,2,-2);SEG(-7,7,-7,2);SEG(-7,2,-2,2);break;
+    }
+#undef SEG
+    SelectObject(dc,ob);SelectObject(dc,op);DeleteObject(pen);
+    if(d->itemState&ODS_FOCUS){InflateRect(&r,-3,-3);DrawFocusRect(dc,&r);}return 1;
+}
+
 static LRESULT CALLBACK main_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if(drag_list_message&&msg==drag_list_message)return handle_drag(wnd,(DRAGLISTINFO*)lp);
     switch (msg) {
     case WM_CREATE:
-        add_button(wnd, "New", IDC_NEW, 10, 10, 82);
-        add_button(wnd, "Settings", IDC_SETTINGS, 100, 10, 82);
-        add_button(wnd, "View", 1008, 190, 10, 82);
-        add_button(wnd, "Start", IDC_START, 280, 10, 82);
+        toolbar_tip=CreateWindowExA(WS_EX_TOPMOST,TOOLTIPS_CLASSA,NULL,WS_POPUP|TTS_ALWAYSTIP,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,wnd,NULL,g_instance,NULL);
+        toolbar_button(wnd,IDC_NEW,10,"New"); toolbar_button(wnd,IDC_SETTINGS,54,"Settings");
+        toolbar_button(wnd,IDC_START,98,"Start"); toolbar_button(wnd,1009,142,"Stop");
+        toolbar_button(wnd,1008,186,"View"); toolbar_button(wnd,1010,230,"Refresh");
+        EnableWindow(GetDlgItem(wnd,1009),FALSE);
         { HMENU bar=CreateMenu(), file=CreatePopupMenu(), machine=CreatePopupMenu(); AppendMenuA(file,MF_STRING,IDC_NEW,"New\tInsert"); AppendMenuA(file,MF_STRING,IDC_DELETE,"Delete definition\tDelete"); AppendMenuA(machine,MF_STRING,IDC_SETTINGS,"Settings\tAlt+Enter"); AppendMenuA(machine,MF_STRING,IDC_START,"Start"); AppendMenuA(machine,MF_STRING,1008,"View console"); AppendMenuA(machine,MF_SEPARATOR,0,NULL); AppendMenuA(machine,MF_STRING,1006,"Move up\tCtrl+Up"); AppendMenuA(machine,MF_STRING,1007,"Move down\tCtrl+Down"); AppendMenuA(bar,MF_POPUP,(UINT_PTR)file,"File"); AppendMenuA(bar,MF_POPUP,(UINT_PTR)machine,"Machine"); SetMenu(wnd,bar); }
         g_list = CreateWindowExA(WS_EX_CLIENTEDGE, "LISTBOX", "",
                                  WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL,
@@ -1004,7 +1177,30 @@ static LRESULT CALLBACK main_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         drag_list_message=RegisterWindowMessageA(DRAGLISTMSGSTRING);
         if(!MakeDragList(g_list))message(wnd,"Drag ordering unavailable; use the Machine menu.",MB_OK|MB_ICONWARNING);
         refresh_list();
+        SetTimer(wnd,41,2000,NULL); poll_status(wnd); update_power(wnd);
         return 0;
+    case WM_TIMER:
+        if(wp==41){if(!stop_busy)poll_status(wnd);update_power(wnd);}
+        return 0;
+    case WM_STOP_READY: {
+        stop_job_t *j=(stop_job_t*)lp;unsigned i;stop_busy=0;
+        if(j->generation==status_generation){for(i=0;i<g_item_count;i++)if(!_stricmp(j->probe.path,g_items[i].path)){g_items[i].status=j->result==2?2:0;break;}}
+        if(!j->result)message(wnd,"Stop could not be confirmed.",MB_OK|MB_ICONWARNING);
+        else if(j->result==1)message(wnd,"Stop accepted; process termination could not be confirmed.",MB_OK|MB_ICONINFORMATION);
+        free(j);InvalidateRect(g_list,NULL,FALSE);update_power(wnd);poll_status(wnd);return 0;
+    }
+    case WM_STATUS_READY: {
+        status_batch_t *b=(status_batch_t*)lp; unsigned i,j;
+        status_busy=0;
+        if(b->generation==status_generation){
+            for(i=0;i<b->count;i++)for(j=0;j<g_item_count;j++)if(!_stricmp(b->probes[i].path,g_items[j].path)){
+                int next=b->probes[i].running?1:(g_items[j].status==2?2:0);
+                if(g_items[j].status!=next){RECT r;g_items[j].status=next;if(SendMessageA(g_list,LB_GETITEMRECT,j,(LPARAM)&r)!=LB_ERR)InvalidateRect(g_list,&r,FALSE);}
+                break;
+            }
+        }
+        free(b); update_power(wnd); return 0;
+    }
     case WM_SIZE:
         if (g_list) MoveWindow(g_list, 10, 48, LOWORD(lp) - 20, HIWORD(lp) - 58, TRUE);
         return 0;
@@ -1027,7 +1223,8 @@ static LRESULT CALLBACK main_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             menu=CreatePopupMenu();
             AppendMenuA(menu,MF_STRING,1008,"View console");
             AppendMenuA(menu,MF_STRING,IDC_SETTINGS,"Settings");
-            AppendMenuA(menu,MF_STRING,IDC_START,"Start");
+            AppendMenuA(menu,MF_STRING|(g_items[i].status==1?MF_GRAYED:0),IDC_START,"Start");
+            AppendMenuA(menu,MF_STRING|((g_items[i].status==1&&!stop_busy)?0:MF_GRAYED),1009,"Stop");
             AppendMenuA(menu,MF_SEPARATOR,0,NULL);
             AppendMenuA(menu,MF_STRING,1006,"Move up");
             AppendMenuA(menu,MF_STRING,1007,"Move down");
@@ -1043,11 +1240,14 @@ static LRESULT CALLBACK main_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDC_NEW: new_machine(); return 0;
         case IDC_SETTINGS: settings_machine(); return 0;
         case IDC_DELETE: delete_machine(); return 0;
-        case IDC_START: start_machine(); return 0;
+        case IDC_START: {int i=selected_index();if(i>=0&&!stop_busy&&g_items[i].status!=1){g_items[i].status=0;start_machine();}update_power(wnd);return 0;}
+        case 1009: stop_machine(wnd);update_power(wnd);return 0;
         case 1008: view_machine(); return 0;
+        case 1010: refresh_list(); poll_status(wnd); return 0;
         case 1006: move_item(selected_index(),selected_index()-1);return 0;
         case 1007: move_item(selected_index(),selected_index()+1);return 0;
         case IDC_MACHINE_LIST:
+            update_power(wnd);
             if (HIWORD(wp) == LBN_DBLCLK) SendMessageA(wnd,WM_COMMAND,1008,0);
             return 0;
         }
@@ -1060,21 +1260,26 @@ static LRESULT CALLBACK main_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
     case WM_DRAWITEM: {
         DRAWITEMSTRUCT *di = (DRAWITEMSTRUCT *)lp;
+        if(di->CtlType==ODT_BUTTON && draw_toolbar(di))return TRUE;
         if (di->CtlID == IDC_MACHINE_LIST && di->itemID != (UINT)-1 && di->itemID < g_item_count) {
             RECT rc = di->rcItem;
             COLORREF bg = (di->itemState & ODS_SELECTED) ? GetSysColor(COLOR_HIGHLIGHT) : GetSysColor(COLOR_WINDOW);
             COLORREF fg = (di->itemState & ODS_SELECTED) ? GetSysColor(COLOR_HIGHLIGHTTEXT) : GetSysColor(COLOR_WINDOWTEXT);
             HBRUSH br = CreateSolidBrush(bg);
             FillRect(di->hDC, &rc, br); DeleteObject(br);
-            draw_machine_icon(di->hDC, rc.left + 6, rc.top + 5, 32, g_items[di->itemID].cfg.icon);
+            { int st=g_items[di->itemID].status; int y=(rc.top+rc.bottom)/2;
+              HBRUSH dot=CreateSolidBrush(st==1?RGB(30,170,65):st==2?RGB(215,45,45):RGB(150,150,150));
+              HGDIOBJ old=SelectObject(di->hDC,dot), pen=SelectObject(di->hDC,GetStockObject(NULL_PEN));
+              Ellipse(di->hDC,rc.left+7,y-5,rc.left+17,y+5); SelectObject(di->hDC,pen);SelectObject(di->hDC,old);DeleteObject(dot); }
+            draw_machine_icon(di->hDC, rc.left + 23, rc.top + 5, 32, g_items[di->itemID].cfg.icon);
             SetBkMode(di->hDC, TRANSPARENT); SetTextColor(di->hDC, fg);
-            { RECT tr = { rc.left + 46, rc.top, rc.right - 4, rc.bottom }; DrawTextA(di->hDC, g_items[di->itemID].cfg.name, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS); }
+            { RECT tr = { rc.left + 63, rc.top, rc.right - 4, rc.bottom }; DrawTextA(di->hDC, g_items[di->itemID].cfg.name, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS); }
             if (di->itemState & ODS_FOCUS) DrawFocusRect(di->hDC, &rc);
             return TRUE;
         }
         break;
     }
-    case WM_DESTROY: PostQuitMessage(0); return 0;
+    case WM_DESTROY: KillTimer(wnd,41); PostQuitMessage(0); return 0;
     }
     return DefWindowProcA(wnd, msg, wp, lp);
 }
@@ -1092,6 +1297,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR command_line, i
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = main_proc;
     wc.hInstance = instance;
+    wc.hIcon = LoadIconA(instance, MAKEINTRESOURCEA(101));
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     g_main_brush = CreateSolidBrush(UI_SURFACE_COLOR);
     g_content_brush = CreateSolidBrush(UI_CONTENT_COLOR);
